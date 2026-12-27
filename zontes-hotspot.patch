@@ -1,0 +1,1377 @@
+diff --git a/README.md b/README.md
+index 79c53a6..933ea8d 100644
+--- a/README.md
++++ b/README.md
+@@ -76,6 +76,7 @@ CFMoto · Voge · Morini · Morbidelli · QJ Motor · Rieju · UM · Wmoto · GO
+ | 🎙️ **Voice / Assistant** | Streams your (helmet) mic to Android Auto so "Hey Google" sets a destination hands-free. |
+ | ⚡ **One-tap Connect & Auto-connect** | Remembers your bike; reconnects on launch when in range; Wi‑Fi join timeout + auto re-join after ignition cycles. |
+ | 📶 **Wi‑Fi AP or Direct (P2P)** | Normal hotspot join, or **Wi‑Fi Direct** for dashes that are Group Owners (e.g. **CL‑C450**). Setup: Auto / AP / P2P. |
++| 📲 **Phone hotspot mode** | For dashes that are Wi‑Fi *clients* (some **Zontes**): the bike joins your phone's hotspot. See [Phone hotspot mode](#-phone-hotspot-mode-dash-joins-your-phone). |
+ | 🖼️ **Screen margins** | Dedicated page — inset Android Auto from top/bottom/left/right (e.g. blank the 800NK Advanced MotoPlay pull-down). |
+ | 🏍️ **Garage (multiple bikes)** | Name + photo per bike; each keeps its own display, resolution, power, and button settings. |
+ | 🛰️ **Trip computer + ride logging** | Live speed/distance/duration from GPS, auto-logs every ride, day calendar of saved trips, route thumbnails, **Export GPX**. |
+@@ -309,6 +310,22 @@ Android Auto only supports a fixed set of resolutions, and dashes come in differ
+ > HD is sharper but heavier and can black-screen on some dashes — drop to a smaller size or Auto if
+ > that happens.
+ 
++### 📲 Phone hotspot mode (dash joins your phone)
++
++Some dashes (reported on **Zontes**) have no Wi‑Fi network of their own and join the phone's hotspot.
++
++1. Pair the bike: scan the dash QR if it has one, or **Garage → enter Wi‑Fi manually** and tick
++   **The bike joins my phone's hotspot**. To force the mode for an already saved bike, use
++   **Setup → Wi‑Fi transport → Phone hotspot**.
++2. Turn on Android's hotspot with the name/password the dash expects (Android does not let apps do
++   this). If the bike doesn't join, try the other band (2.4 / 5 GHz), and turn off the option that
++   shuts the hotspot down when nothing is connected.
++3. Force-stop Carbit / EasyConnect, open the EasyConnect screen on the dash and leave it there, tap
++   **Connect**.
++
++The app listens on the hotspot interface (`10920`–`10922`) and searches it for the dash until you tap
++**Stop**. If it doesn't link, **Share Logs** and look for the `[HOTSPOT]` lines.
++
+ ### 🌗 Map dark mode
+ 
+ Switch the dash map between light and dark to match the light. Set it from **Setup ▸ Map theme**, the
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt b/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt
+index 01d839b..8efb77b 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt
+@@ -59,6 +59,8 @@ class AndroidAutoService : Service() {
+     @Volatile private var sawStream = false         // we reached STREAMING at least once this session
+     @Volatile private var resumeSteadyReached = false
+     private var wifiDownSince = 0L
++    /** One automatic resume per park; if Android blocks it, the notification takes over. */
++    private var hotspotResumeTried = false
+     private var watchdogStarted = false
+ 
+     override fun onBind(intent: Intent?): IBinder? = null
+@@ -165,6 +167,15 @@ class AndroidAutoService : Service() {
+     private fun tickReconnectSupervisor() {
+         if (ConnectionState.phase == Phase.STREAMING) sawStream = true
+         if (!AppSettings.autoRecovery(this)) return
++        // No network callback exists for our own hotspot, so poll for it coming back while parked.
++        if (isRunning && aaParked && PhoneHotspotLink.isUp(this)) {
++            if (!hotspotResumeTried) {
++                hotspotResumeTried = true
++                LogBus.log("[AA] phone hotspot is back — resuming")
++                doResume()
++            }
++            return
++        }
+         if (!isRunning || aaParked || !sawStream) return
+         // Never tear down while the Map / GPX Presentation is live — backgrounding or a brief
+         // Wi‑Fi blip must not kill the dash map (wake lock + VirtualDisplay stay up).
+@@ -176,7 +187,8 @@ class AndroidAutoService : Service() {
+         // Only park for a real Wi-Fi outage — a dash-only drop with Wi-Fi still up is the prober's job.
+         val apConnected = BikeWifi.currentNetwork != null
+         val p2pConnected = BikeWifiP2p.isConnected
+-        if (!bikeTransportConnected(apConnected, p2pConnected)) {
++        val hotspotUp = PhoneHotspotLink.isUp(this)
++        if (!bikeTransportConnected(apConnected, p2pConnected, hotspotUp)) {
+             if (AppSettings.keepWifiAfterDisconnect(this)) {
+                 wifiDownSince = 0L
+                 return
+@@ -184,12 +196,12 @@ class AndroidAutoService : Service() {
+             val now = System.currentTimeMillis()
+             if (wifiDownSince == 0L) {
+                 wifiDownSince = now
+-                LogBus.log("[AA] bike transport unavailable (ap=$apConnected p2p=$p2pConnected) — starting grace")
++                LogBus.log("[AA] bike transport unavailable (ap=$apConnected p2p=$p2pConnected hotspot=$hotspotUp) — starting grace")
+             }
+             else if (now - wifiDownSince > GRACE_MS) parkAa()
+         } else {
+             if (wifiDownSince != 0L) {
+-                LogBus.log("[AA] bike transport recovered (ap=$apConnected p2p=$p2pConnected)")
++                LogBus.log("[AA] bike transport recovered (ap=$apConnected p2p=$p2pConnected hotspot=$hotspotUp)")
+             }
+             wifiDownSince = 0L
+         }
+@@ -228,6 +240,7 @@ class AndroidAutoService : Service() {
+     private fun parkAa() {
+         if (aaParked) return
+         aaParked = true
++        hotspotResumeTried = false
+         LogBus.log("[AA] bike Wi-Fi gone > ${GRACE_MS / 1000}s — parking Android Auto to save battery; watching for the bike")
+         ConnectionState.set(Phase.WAITING_FOR_BIKE, "will resume when the bike is back")
+         tearDownAaKeepService()
+@@ -266,7 +279,9 @@ class AndroidAutoService : Service() {
+             LogBus.log("→ Android Auto video is live (resume)")
+             BikeLink.markAaVideoSteady()
+         }
+-        BikeLink.markWifiReady(BikeWifi.currentNetwork)
++        val hotspot = if (PhoneHotspotLink.active) PhoneHotspotLink.subnets(this).firstOrNull() else null
++        if (hotspot != null) BikeLink.markHotspotReady(hotspot.localAddress)
++        else BikeLink.markWifiReady(BikeWifi.currentNetwork)
+         dev.zanderp.opencfmoto.aa.AaSelfMode.trigger(applicationContext, log = LogBus::log)
+ 
+         // If AA can't self-start from the background (BAL), retry once then hand off to the foreground.
+@@ -699,8 +714,11 @@ class AndroidAutoService : Service() {
+         private const val GRACE_MS = 180_000L          // SoftAP blinks; 60s was parking mid-ride
+         private const val RESUME_STEADY_TIMEOUT_MS = 12_000L // wait for AA video before falling back
+ 
+-        internal fun bikeTransportConnected(apConnected: Boolean, p2pConnected: Boolean): Boolean =
+-            apConnected || p2pConnected
++        internal fun bikeTransportConnected(
++            apConnected: Boolean,
++            p2pConnected: Boolean,
++            hotspotUp: Boolean = false,
++        ): Boolean = apConnected || p2pConnected || hotspotUp
+ 
+         /** Intent extra: MainActivity should re-project on open (BAL-safe resume after a park). */
+         const val EXTRA_RESUME = "dev.zanderp.opencfmoto.RESUME_PROJECTION"
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt b/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt
+index 6e4c9af..88f76db 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt
+@@ -172,6 +172,8 @@ enum class WifiTransport(val id: String, val label: String) {
+     AUTO("auto", "Auto (from QR)"),
+     AP("ap", "Force Wi‑Fi AP"),
+     P2P("p2p", "Force Wi‑Fi Direct"),
++    /** Dash is a Wi‑Fi client of the phone's own hotspot (Zontes). */
++    HOTSPOT("hotspot", "Phone hotspot (bike joins your phone)"),
+     ;
+ 
+     companion object {
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/BikeLink.kt b/app/src/main/java/dev/zanderp/opencfmoto/BikeLink.kt
+index 108bde2..d8540f7 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/BikeLink.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/BikeLink.kt
+@@ -37,6 +37,8 @@ object BikeLink {
+     /** Wi‑Fi Direct path: no [Network], so the prober binds/probes with these overrides. */
+     @Volatile private var p2pBindIp: Inet4Address? = null
+     @Volatile private var p2pGatewayIp: Inet4Address? = null
++    /** Phone-hotspot path: only [p2pBindIp] is known; the prober finds the dash itself. */
++    @Volatile private var phoneHotspot = false
+     @Volatile private var aaDropRetried = false
+ 
+     /** Reset the gate at the start of a fresh Android Auto connection attempt. */
+@@ -49,6 +51,7 @@ object BikeLink {
+         proberStarted = false
+         p2pBindIp = null
+         p2pGatewayIp = null
++        phoneHotspot = false
+         aaDropRetried = false
+         AaVideoBridge.aaSessionSeen = false
+         // Leave the bike Network held, but unpin the process so AA can use 127.0.0.1.
+@@ -87,6 +90,17 @@ object BikeLink {
+         maybeStartProbe()
+     }
+ 
++    /** Phone hosts the hotspot: listen on [bindIp] and look for the dash from there. */
++    @Synchronized
++    fun markHotspotReady(bindIp: Inet4Address) {
++        p2pBindIp = bindIp
++        p2pGatewayIp = null
++        phoneHotspot = true
++        bikeNetwork = null
++        networkReady = true
++        maybeStartProbe()
++    }
++
+     private fun maybeStartProbe() {
+         if (proberStarted || !aaVideoSteady || !networkReady) return
+         val p = prober ?: return
+@@ -100,7 +114,12 @@ object BikeLink {
+         ConnectionState.set(Phase.PXC_CONNECTING)
+         appContext?.let { DashClockBle.start(it) }
+         try {
+-            p.start(bikeNetwork, gatewayOverride = p2pGatewayIp, bindIpOverride = p2pBindIp)
++            p.start(
++                bikeNetwork,
++                gatewayOverride = p2pGatewayIp,
++                bindIpOverride = p2pBindIp,
++                phoneHotspot = phoneHotspot,
++            )
+         } catch (e: Exception) {
+             LogBus.log("prober start failed: $e")
+             ConnectionState.set(Phase.ERROR, "prober start failed")
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt b/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt
+index 3716e5f..4d905ab 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt
+@@ -302,6 +302,7 @@ object BikeWifi {
+      * enabled Setup → keep bike Wi-Fi after disconnect.
+      */
+     fun releaseSession(context: Context, log: (String) -> Unit) {
++        PhoneHotspotLink.end()
+         if (AppSettings.keepWifiAfterDisconnect(context)) {
+             park(context, log)
+             BikeWifiP2p.park(log)
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/DependencyPrompt.kt b/app/src/main/java/dev/zanderp/opencfmoto/DependencyPrompt.kt
+index 4dc9f5d..afbbe5e 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/DependencyPrompt.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/DependencyPrompt.kt
+@@ -82,7 +82,9 @@ object DependencyPrompt {
+             )
+         }
+         // Wi‑Fi is advisory here only — [WifiGate] already prompts when Connect actually runs.
+-        if (!WifiGate.isWifiEnabled(ctx)) {
++        val hotspotMode = AppSettings.transport(ctx) == WifiTransport.HOTSPOT ||
++            BikeMemory.lastQr(ctx)?.let { PhoneHotspotLink.wantedFor(ctx, it) } == true
++        if (!hotspotMode && !WifiGate.isWifiEnabled(ctx)) {
+             add(
+                 Issue(
+                     id = "wifi",
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt b/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
+index 72806cc..94655d9 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
+@@ -42,10 +42,25 @@ class EasyConnProber(
+         const val PORT_PXC_CTRL   = 10922   // PXCService ctrl (channel selects + CLIENT_INFO)
+         const val BIKE_PROBE_PORT = 10930   // bike's EasyConn mDNS/probe endpoint
+         const val SPOOFED_PACKAGE = "com.cfmoto.cfmotointernational"
++        /**
++         * Companion apps to introduce ourselves as in hotspot mode, in order. A dash may ignore a
++         * name it doesn't know. The Zontes and Carbit names are what the MOTO-HUB project saw
++         * dashes advertise or acknowledge.
++         */
++        private val HOTSPOT_IDENTITIES = listOf(
++            "net.easyconn.carman.neutral", // Carbit 驾驶伴侣, the app Zontes 310-era dashes ask for
++            SPOOFED_PACKAGE,
++            "tayo.com.ZontesIntelligence",
++            "net.easyconn.easyride.wws",
++            "net.easyconn.carman",
++            "com.carbit.easyconnect",
++        )
+         private val LISTEN_PORTS = intArrayOf(PORT_PXC_CTRL, PORT_MEDIA_CTRL, PORT_MEDIA_DATA)
+         /** How many times to auto re-probe after a link drop before giving up (user taps Connect). */
+         /** Cap before Phase.ERROR; watchdog [rearmFromError] resets this so a bike back in range recovers. */
+         private const val MAX_RECONNECT_ATTEMPTS = 20
++        /** Hotspot search passes (~20s each with NSD) before hinting that the dash isn't there. */
++        private const val HOTSPOT_HINT_ROUND = 3
+         /** Proactive PXC heartbeat interval on each :10922 channel socket (CAR_CTRL + CAR_DATA). */
+         private const val PXC_HEARTBEAT_INTERVAL_MS = 2000L
+ 
+@@ -112,6 +127,13 @@ class EasyConnProber(
+     // force a clean reconnect by dropping them (which trips the existing onAllConnectionsClosed path).
+     private val activeClients = java.util.Collections.synchronizedList(ArrayList<Socket>())
+ 
++    /** Phone-hosts-hotspot mode: the dash is a DHCP client, so its address is found, not derived. */
++    @Volatile private var phoneHotspot = false
++    /** The identity a hotspot dash acknowledged; tried first from then on. */
++    @Volatile private var acceptedIdentity: String? = null
++    /** Bumped on every start/stop so a search loop from an earlier session exits. */
++    private val hotspotGen = AtomicInteger(0)
++
+     // Auto-reconnect: the phone keeps listening on all three ports for the whole session, so if the
+     // dash drops the link while Wi-Fi is still up we just re-send the mDNS probe to invite it back —
+     // no user Stop/Start. Retained connection params + a live-connection counter drive this.
+@@ -127,11 +149,14 @@ class EasyConnProber(
+      * @param gatewayOverride when set (Wi‑Fi Direct P2P path), use this bike GO IP instead of
+      *   resolving from [Network] link properties — P2P often has no default route.
+      * @param bindIpOverride phone's P2P interface address when there is no [Network] to bind.
++     * @param phoneHotspot the dash joined *our* hotspot: listen on [bindIpOverride] straight away
++     *   and keep searching for the dash there (see [hotspotLoop]); no bike IP is needed.
+      */
+     fun start(
+         network: Network?,
+         gatewayOverride: java.net.Inet4Address? = null,
+         bindIpOverride: java.net.Inet4Address? = null,
++        phoneHotspot: Boolean = false,
+     ) {
+         if (running) {
+             // Mode switches (AA↔Map↔Mirror) must never no-op on a half-dead session
+@@ -146,12 +171,13 @@ class EasyConnProber(
+         reconnectAttempts = 0
+         liveConns.set(0)
+         this.network = network
++        this.phoneHotspot = phoneHotspot
+         dumpEnvironment(network)
+ 
+         val myIp = bindIpOverride ?: pickBikeInterfaceIp(network)
+         if (myIp == null) { log("could not resolve our IPv4 on the bike network; aborting"); return }
+-        val bikeIp = gatewayOverride ?: resolveGateway(network)
+-        if (bikeIp == null) {
++        val bikeIp = gatewayOverride ?: if (phoneHotspot) null else resolveGateway(network)
++        if (bikeIp == null && !phoneHotspot) {
+             log(
+                 "could not resolve bike gateway IP; aborting" +
+                     (if (network != null) " — if Wi‑Fi is up, open MotoPlay / show the pairing QR on the dash"
+@@ -161,7 +187,7 @@ class EasyConnProber(
+         }
+         this.myIp = myIp
+         this.bikeIp = bikeIp
+-        log("our IP=${myIp.hostAddress}  bike IP=${bikeIp.hostAddress}")
++        log("our IP=${myIp.hostAddress}  bike IP=${bikeIp?.hostAddress ?: "(searching hotspot)"}")
+ 
+         running = true
+         acquireMulticastLock()
+@@ -219,8 +245,13 @@ class EasyConnProber(
+         }
+ 
+         // 2. Discover EasyConn (NSD → :10930 wake → nearby port scan), then MDNS_RESPOND.
+-        thread(name = "ec-probe", isDaemon = true) {
+-            discoverAndProbe(bikeIp, myIp, network)
++        if (phoneHotspot) {
++            val gen = hotspotGen.incrementAndGet()
++            thread(name = "ec-hotspot", isDaemon = true) { hotspotLoop(gen, myIp) }
++        } else if (bikeIp != null) {
++            thread(name = "ec-probe", isDaemon = true) {
++                discoverAndProbe(bikeIp, myIp, network)
++            }
+         }
+         startHeartbeatLog()
+         stitchExec = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+@@ -295,6 +326,7 @@ class EasyConnProber(
+ 
+     fun stop() {
+         running = false
++        hotspotGen.incrementAndGet()
+         probed = false
+         everConnected = false
+         reprobing = false
+@@ -447,6 +479,147 @@ class EasyConnProber(
+         }
+     }
+ 
++    /**
++     * Phone-hotspot search: runs for the whole session, so it covers the first connect, a dash
++     * that joins late, and one that comes back on a new DHCP address. The [LISTEN_PORTS] servers
++     * are already open, so a dash that dials the hotspot gateway unprompted links up as well.
++     */
++    private fun hotspotLoop(gen: Int, myIp: Inet4Address) {
++        fun alive() = running && hotspotGen.get() == gen
++        fun pause(ms: Long): Boolean {
++            val until = System.currentTimeMillis() + ms
++            while (alive() && System.currentTimeMillis() < until) {
++                try { Thread.sleep(250) } catch (_: InterruptedException) { return false }
++            }
++            return alive()
++        }
++        fun linked() = activeClients.isNotEmpty()
++
++        var round = 0
++        var hotspotOff = false
++        while (alive()) {
++            if (linked()) {
++                round = 0
++                if (!pause(2_000)) return
++                continue
++            }
++            val subnets = PhoneHotspotLink.subnets(context)
++            val subnet = subnets.firstOrNull { it.localAddress == myIp }
++            if (subnet == null) {
++                val moved = subnets.firstOrNull()
++                if (moved != null) {
++                    // Hotspot was toggled and came back on another address: rebind the servers.
++                    log("[HOTSPOT] address changed → ${moved.localAddress.hostAddress}; restarting link")
++                    if (alive()) {
++                        start(null, bindIpOverride = moved.localAddress, phoneHotspot = true)
++                    }
++                    return
++                }
++                if (!hotspotOff) {
++                    hotspotOff = true
++                    log("[HOTSPOT] hotspot is off — waiting for it to come back")
++                    ConnectionState.set(
++                        Phase.WAITING_FOR_BIKE, context.getString(R.string.main_phone_hotspot_off),
++                    )
++                }
++                if (!pause(2_000)) return
++                continue
++            }
++            round++
++            if (round == 1 || hotspotOff) {
++                hotspotOff = false
++                ConnectionState.set(
++                    if (everConnected) Phase.RECONNECTING else Phase.PXC_CONNECTING,
++                    context.getString(R.string.main_phone_hotspot_listening),
++                )
++            }
++            probed = false
++            searchHotspot(subnet, myIp, round) { alive() && !linked() }
++            // After an accepted probe the dash needs a moment to dial back.
++            val waitUntil = System.currentTimeMillis() + 8_000
++            while (probed && !linked() && System.currentTimeMillis() < waitUntil) {
++                if (!pause(500)) return
++            }
++            if (!alive()) return
++            if (linked()) continue
++            if (round == HOTSPOT_HINT_ROUND) {
++                // Tell the rider, but keep listening and searching. If it never worked, the hotspot
++                // name/password may be wrong: show the setup dialog again on the next Connect.
++                if (!everConnected) PhoneHotspotAssist.setSetupDone(context, false)
++                ConnectionState.set(
++                    Phase.PXC_CONNECTING, context.getString(R.string.main_phone_hotspot_no_peer),
++                )
++            }
++            // A parked bike leaves the hotspot up for hours — slow down.
++            if (!pause(if (round < 20) 2_000L else 20_000L)) return
++        }
++    }
++
++    /** One search pass over the hotspot: subnet sweep, then NSD. Sets [probed] when accepted. */
++    private fun searchHotspot(
++        subnet: PhoneHotspotScan.Subnet,
++        myIp: Inet4Address,
++        round: Int,
++        keepGoing: () -> Boolean,
++    ) {
++        val peers = PhoneHotspotScan.sweep(subnet)
++        if (round <= 3 || round % 10 == 0 || peers.isNotEmpty()) {
++            log(
++                "[HOTSPOT] sweep #$round ${subnet.interfaceName} " +
++                    "${subnet.localAddress.hostAddress}/${subnet.prefixLength}: " +
++                    if (peers.isEmpty()) "no devices answered"
++                    else peers.joinToString { "${it.host.hostAddress} open=${it.openPorts}" },
++            )
++        }
++        for (peer in peers) {
++            if (!keepGoing()) return
++            val ports = (
++                peer.openPorts + EasyConnDiscovery.scanOpenPorts(
++                    peer.host, null, myIp, ::openOnBikeNetwork, log,
++                )
++                ).distinct().sortedBy { if (it == BIKE_PROBE_PORT) 0 else 1 }
++            for (port in ports) {
++                if (!keepGoing()) return
++                if (probeWithIdentities(peer.host, port, myIp, null, keepGoing)) return
++            }
++        }
++        if (!keepGoing()) return
++        val ep = EasyConnDiscovery.discoverNsd(context, log)
++        if (!keepGoing()) return
++        if (ep != null) {
++            probeWithIdentities(ep.host, ep.port, myIp, ep.packageName, keepGoing)
++        } else if (round == 2 && !everConnected) {
++            // On the hotspot but silent: its open ports show whether it speaks another protocol.
++            for (peer in peers) {
++                if (!keepGoing()) return
++                val open = PhoneHotspotScan.openPorts(subnet, peer.host)
++                log("[HOTSPOT] ${peer.host.hostAddress} did not answer as EasyConn; open TCP ports: $open")
++            }
++        }
++    }
++
++    /** Wake the dash under each known companion-app name until it accepts one. */
++    private fun probeWithIdentities(
++        host: Inet4Address,
++        port: Int,
++        myIp: Inet4Address,
++        advertised: String?,
++        keepGoing: () -> Boolean,
++    ): Boolean {
++        val order = (listOfNotNull(acceptedIdentity, advertised) + HOTSPOT_IDENTITIES).distinct()
++        for (identity in order) {
++            if (!keepGoing()) return false
++            probeTarget(host, port, myIp, null, attempts = 1, identity = identity)
++            if (probed) {
++                if (acceptedIdentity != identity) log("[HOTSPOT] dash accepted us as $identity")
++                acceptedIdentity = identity
++                bikeIp = host
++                return true
++            }
++        }
++        return false
++    }
++
+     /** Try MOTOMORINI Yunmo TCP after EasyConn discovery fails. */
+     private fun tryYunmoFallback(bikeIp: Inet4Address, network: Network?): Boolean {
+         if (!running) return false
+@@ -488,6 +661,7 @@ class EasyConnProber(
+         myIp: Inet4Address,
+         network: Network?,
+         attempts: Int,
++        identity: String = SPOOFED_PACKAGE,
+     ) {
+         var attempt = 0
+         while (running && attempt < attempts && !probed) {
+@@ -501,7 +675,7 @@ class EasyConnProber(
+                 sock.connect(InetSocketAddress(host, port), 3000)
+                 sock.soTimeout = 5000
+ 
+-                val json = JSONProbe()
++                val json = JSONProbe(identity)
+                 log("[PROBE] -> MDNS_RESPOND (0x70000010) $json")
+                 PxcFrame(PxcFrame.CMD_MDNS_RESPOND, json.toByteArray(Charsets.UTF_8))
+                     .write(sock.getOutputStream())
+@@ -587,8 +761,8 @@ class EasyConnProber(
+         return s
+     }
+ 
+-    private fun JSONProbe(): String =
+-        "{\"phoneType\":\"Android\",\"packageName\":\"$SPOOFED_PACKAGE\"}"
++    private fun JSONProbe(identity: String): String =
++        "{\"phoneType\":\"Android\",\"packageName\":\"$identity\"}"
+ 
+     private fun spawnAccept(port: Int, server: ServerSocket) =
+         thread(name = "ec-accept-$port", isDaemon = true) {
+@@ -619,6 +793,15 @@ class EasyConnProber(
+      */
+     private fun onAllConnectionsClosed() {
+         if (!running || !everConnected || reprobing) return
++        if (phoneHotspot) {
++            // [hotspotLoop] is still running and picks this up; just reset the stream state.
++            log("[reconnect] link lost — searching the hotspot again")
++            framesSent = 0   // so the first frame after reconnect re-signals STREAMING
++            ConnectionState.set(
++                Phase.RECONNECTING, context.getString(R.string.main_phone_hotspot_listening),
++            )
++            return
++        }
+         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+             log("[reconnect] gave up after $reconnectAttempts attempts — tap Connect to retry")
+             ConnectionState.set(Phase.ERROR, "lost bike link")
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt b/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
+index 3882c05..3bcdc6d 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
+@@ -183,7 +183,12 @@ class MainActivity : AppCompatActivity() {
+      *  and a fresh scan, so both paths behave identically. */
+     private fun startAaFlow(qr: QrData) {
+         try {
+-            if (!WifiGate.ensureEnabledOrPrompt(this)) return
++            if (!phoneTransportReady(qr)) return
++            if (PhoneHotspotLink.wantedFor(this, qr) && !phoneHotspotReady()) {
++                // Settle this first: Android Auto takes the foreground and would cover the dialog.
++                setUpHotspotThenConnect(qr)
++                return
++            }
+             // AA Connect needs Nearby + Bluetooth so HUR (START_WIRELESS_PROJECTION) can run when
+             // WirelessStartupActivity is a no-op (common on AA 16.4+/17.4+). Mirror/Map unchanged.
+             if (!ensureNearbyBtForAaConnect()) return
+@@ -260,6 +265,61 @@ class MainActivity : AppCompatActivity() {
+         }
+     }
+ 
++    /**
++     * Phone Wi‑Fi must be on to join the bike — but not when the bike joins *us*: many phones turn
++     * Wi‑Fi off to run a hotspot, and asking for it back would kill the hotspot.
++     */
++    private fun phoneTransportReady(qr: QrData): Boolean =
++        PhoneHotspotLink.wantedFor(this, qr) || WifiGate.ensureEnabledOrPrompt(this)
++
++    private fun phoneHotspotReady(): Boolean =
++        PhoneHotspotAssist.isSetupDone(this) && PhoneHotspotLink.subnets(this).isNotEmpty()
++
++    /** Assist dialog, then start Android Auto once the hotspot is on and we're back on screen. */
++    private fun setUpHotspotThenConnect(qr: QrData) {
++        val token = PhoneHotspotLink.begin()
++        ConnectionState.set(Phase.JOINING_WIFI, getString(R.string.main_phone_hotspot_off))
++        val main = android.os.Handler(android.os.Looper.getMainLooper())
++        val poll = object : Runnable {
++            val deadline = System.currentTimeMillis() + PHONE_HOTSPOT_WAIT_MS
++            override fun run() {
++                if (isDestroyed || !PhoneHotspotLink.isCurrent(token)) return
++                if (hasWindowFocus() && phoneHotspotReady()) {
++                    startAaFlow(qr)
++                    return
++                }
++                if (System.currentTimeMillis() > deadline) {
++                    PhoneHotspotLink.end()
++                    ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_no_iface))
++                    return
++                }
++                main.postDelayed(this, 1_000)
++            }
++        }
++        PhoneHotspotAssist.showSetupDialog(
++            activity = this,
++            qr = qr,
++            onContinue = {
++                if (PhoneHotspotLink.subnets(this).isEmpty()) {
++                    val name = PhoneHotspotAssist.loadCreds(this).ssid
++                    Toast.makeText(
++                        this,
++                        if (name.isNotEmpty()) getString(R.string.main_phone_hotspot_waiting_named, name)
++                        else getString(R.string.main_phone_hotspot_hint),
++                        Toast.LENGTH_LONG,
++                    ).show()
++                }
++                main.post(poll)
++            },
++            onCancel = {
++                if (PhoneHotspotLink.isCurrent(token)) {
++                    PhoneHotspotLink.end()
++                    ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_cancelled))
++                }
++            },
++        )
++    }
++
+     private fun aaAlreadyLiveOrTerminal(): Boolean {
+         val p = ConnectionState.phase
+         return AaVideoBridge.aaSessionLive || AaVideoBridge.aaDecoding ||
+@@ -710,7 +770,9 @@ class MainActivity : AppCompatActivity() {
+         if (!explicit && !AndroidAutoService.isParked && ConnectionState.phase != Phase.WAITING_FOR_BIKE) return
+         val saved = BikeMemory.lastQr(this) ?: return
+         // On a plain open (not an explicit tap), only resume when the bike doesn't look clearly absent.
+-        if (!explicit && BikeWifi.isSsidInRange(this, saved.ssid) == false) return
++        val away = if (PhoneHotspotLink.wantedFor(this, saved)) PhoneHotspotLink.subnets(this).isEmpty()
++            else BikeWifi.isSsidInRange(this, saved.ssid) == false
++        if (!explicit && away) return
+         intent?.removeExtra(AndroidAutoService.EXTRA_RESUME)
+         log("→ Resuming projection to '${BikeMemory.lastBikeName(this)}' from the foreground")
+         autoConnectStarted = true
+@@ -760,14 +822,20 @@ class MainActivity : AppCompatActivity() {
+             logAutoConnectSkipOnce("Android Auto not installed")
+             return
+         }
+-        if (!WifiGate.isWifiEnabled(this)) {
++        val hotspotMode = PhoneHotspotLink.wantedFor(this, saved)
++        if (hotspotMode && PhoneHotspotLink.subnets(this).isEmpty()) {
++            logAutoConnectSkipOnce("phone hotspot is off — will retry when it is on")
++            return
++        }
++        if (!hotspotMode && !WifiGate.isWifiEnabled(this)) {
+             // Don't latch autoConnectStarted — retry once the rider turns Wi‑Fi back on.
+             WifiGate.ensureEnabledOrPrompt(this)
+             logAutoConnectSkipOnce("phone Wi‑Fi is off — turn it on to connect")
+             return
+         }
+ 
+-        val inRange = BikeWifi.isSsidInRange(this, saved.ssid)
++        // Our own hotspot never shows up in a Wi‑Fi scan; it being on is the signal.
++        val inRange = if (hotspotMode) true else BikeWifi.isSsidInRange(this, saved.ssid)
+         if (inRange == false) {
+             logAutoConnectSkipOnce("'${BikeMemory.lastBikeName(this)}' not in range — will retry when its Wi-Fi appears")
+             return
+@@ -777,7 +845,7 @@ class MainActivity : AppCompatActivity() {
+         // later onResume doesn't fire a second attempt. Use the main looper (not the view) so a
+         // dependency dialog can't cancel the delayed start with the view.
+         autoConnectStarted = true
+-        val why = if (inRange == true) "Wi-Fi in range" else "range unknown — trying anyway"
++        val why = if (hotspotMode) "phone hotspot is on" else if (inRange == true) "Wi-Fi in range" else "range unknown — trying anyway"
+         log("→ Auto-connect: '${BikeMemory.lastBikeName(this)}' ($why). Disable in Setup ▸ Startup.")
+         ProjectionHolder.projection = null   // bike uses the AA pipeline, not mirror
+         ensureLocationPermission()
+@@ -827,6 +895,7 @@ class MainActivity : AppCompatActivity() {
+             ProjectionService.stop(this)
+             // NOTE: AndroidAutoService is intentionally NOT stopped here — it is a foreground service
+             // meant to keep running when the phone is backgrounded/locked. Use "Stop Android Auto".
++            PhoneHotspotLink.end()
+             BikeWifi.leave(this, ::log)
+             BikeWifiP2p.stop(::log)
+         }
+@@ -1027,21 +1096,22 @@ class MainActivity : AppCompatActivity() {
+      * completes even if the activity is destroyed/recreated after it was armed.
+      */
+     private fun joinWifi(qr: QrData, gateOnAaSteady: Boolean) {
+-        if (!WifiGate.ensureEnabledOrPrompt(this)) return
+-        ConnectionState.set(Phase.JOINING_WIFI)
+-        val transport = AppSettings.transport(this)
+-        // Phone-hosts-hotspot (Zontes action=128 / no SoftAP pwd): dash joins the phone.
+-        if (qr.supportsPhoneHotspot && qr.pwd.isEmpty()) {
++        // Phone-hosts-hotspot (Zontes action=128, manual entry, or forced in Setup).
++        if (PhoneHotspotLink.wantedFor(this, qr)) {
+             joinPhoneHotspot(qr, gateOnAaSteady)
+             return
+         }
++        PhoneHotspotLink.end()
++        if (!WifiGate.ensureEnabledOrPrompt(this)) return
++        ConnectionState.set(Phase.JOINING_WIFI)
++        val transport = AppSettings.transport(this)
+         // AUTO: P2P when the QR is P2P-only (incl. non-DIRECT SSIDs — join by MAC), or DIRECT-*.
+         // SoftAP fallback remains in joinWifiP2p.onFailed for SoftAP-capable units.
+         // Never force P2P when the QR is SoftAP-only (action bit3 clear) — Setup→P2P on those
+         // bikes only burns 25s then falls back (Benelli TRK / bj* SSIDs in the field).
+         val useP2p = when (transport) {
+             WifiTransport.P2P -> qr.supportsP2p || !qr.supportsAp
+-            WifiTransport.AP -> false
++            WifiTransport.AP, WifiTransport.HOTSPOT -> false // HOTSPOT returned above
+             WifiTransport.AUTO ->
+                 (qr.supportsP2p && !qr.supportsAp) ||
+                     (qr.ssid.startsWith("DIRECT-", ignoreCase = true) &&
+@@ -1114,127 +1184,78 @@ class MainActivity : AppCompatActivity() {
+     }
+ 
+     /**
+-     * Dash is the Wi‑Fi client (Carbit `action=128`). Android cannot create a hotspot with the
+-     * dash SSID/password for us — show assist dialog, open tether settings, then poll for EasyConn.
++     * Dash is the Wi‑Fi client. Android cannot create a hotspot with the dash SSID/password for
++     * us, so the assist dialog sends the rider to system settings — unless they have done that
++     * before and the hotspot is already on, in which case Connect stays one-tap.
+      */
+     private fun joinPhoneHotspot(qr: QrData, gateOnAaSteady: Boolean) {
+-        LogBus.log(
+-            "→ phone-hotspot mode (action=${qr.action} mac=${qr.mac}) — " +
+-                "assist dialog (app cannot create AP; set dash SSID/pwd in system hotspot)",
+-        )
++        LogBus.log("→ phone-hotspot mode (action=${qr.action} mac=${qr.mac})")
++        // A SoftAP/P2P session left from another bike would keep the process pinned to it.
++        if (BikeWifi.currentNetwork != null) BikeWifi.leave(applicationContext, LogBus::log)
++        if (BikeWifiP2p.isConnected) BikeWifiP2p.stop(LogBus::log)
++        val token = PhoneHotspotLink.begin()
+         ConnectionState.set(Phase.JOINING_WIFI, getString(R.string.main_phone_hotspot_status))
++        if (PhoneHotspotAssist.isSetupDone(this) && PhoneHotspotLink.isUp(this)) {
++            waitForPhoneHotspot(token, gateOnAaSteady)
++            return
++        }
+         PhoneHotspotAssist.showSetupDialog(
+             activity = this,
+             qr = qr,
+-            onContinue = { startPhoneHotspotScan(gateOnAaSteady) },
++            onContinue = { waitForPhoneHotspot(token, gateOnAaSteady) },
+             onCancel = {
+-                ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_cancelled))
++                if (PhoneHotspotLink.isCurrent(token)) {
++                    PhoneHotspotLink.end()
++                    ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_cancelled))
++                }
+             },
+         )
+     }
+ 
+-    /** Poll for tether iface (~45s) then NSD / subnet EasyConn scan. */
+-    private fun startPhoneHotspotScan(gateOnAaSteady: Boolean) {
+-        val creds = PhoneHotspotAssist.loadCreds(this)
+-        if (creds.ssid.isNotEmpty()) {
+-            Toast.makeText(
+-                this,
+-                getString(R.string.main_phone_hotspot_waiting_named, creds.ssid),
+-                Toast.LENGTH_LONG,
+-            ).show()
+-        } else {
+-            Toast.makeText(this, R.string.main_phone_hotspot_hint, Toast.LENGTH_LONG).show()
+-        }
+-        ConnectionState.set(Phase.JOINING_WIFI, getString(R.string.main_phone_hotspot_status))
++    /**
++     * Wait for the hotspot interface, then hand over to the prober, which listens on it and
++     * searches for the dash. Uses only process-global state: Android Auto may recreate this
++     * activity while we wait.
++     */
++    private fun waitForPhoneHotspot(token: Int, gateOnAaSteady: Boolean) {
++        val app = applicationContext
++        val prober = BikeLink.prober ?: this.prober
++        val main = android.os.Handler(android.os.Looper.getMainLooper())
+         Thread({
+-            try {
+-                var subnets = emptyList<PhoneHotspotScan.Subnet>()
+-                val pollRounds = 30 // ~45s at 1.5s
+-                for (i in 0 until pollRounds) {
+-                    if (ConnectionState.phase == Phase.STOPPED) return@Thread
+-                    subnets = PhoneHotspotScan.tetheringSubnets()
+-                    if (subnets.isNotEmpty()) break
+-                    if (i == 0 || i % 5 == 0) {
+-                        LogBus.log(
+-                            "[HOTSPOT] waiting for tether interface… " +
+-                                "(${i + 1}/$pollRounds) set Android hotspot" +
+-                                creds.ssid.takeIf { it.isNotEmpty() }?.let { " SSID='$it'" }.orEmpty(),
+-                        )
+-                    }
+-                    try {
+-                        Thread.sleep(1_500)
+-                    } catch (_: InterruptedException) {
+-                        return@Thread
+-                    }
+-                }
+-                if (subnets.isEmpty()) {
+-                    LogBus.log(
+-                        "[HOTSPOT] no tether interface after wait — open hotspot settings " +
+-                            "and set the dash SSID/password, then Connect again",
+-                    )
+-                    runOnUiThread {
+-                        ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_no_iface))
+-                        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+-                            .setTitle(R.string.main_phone_hotspot_dialog_title)
+-                            .setMessage(R.string.main_phone_hotspot_no_iface)
+-                            .setPositiveButton(R.string.main_phone_hotspot_open_settings) { _, _ ->
+-                                PhoneHotspotAssist.openHotspotSettings(this)
+-                            }
+-                            .setNegativeButton(android.R.string.ok, null)
+-                            .show()
+-                    }
+-                    return@Thread
++            val deadline = System.currentTimeMillis() + PHONE_HOTSPOT_WAIT_MS
++            var subnet = PhoneHotspotLink.subnets(app).firstOrNull()
++            if (subnet == null) LogBus.log("[HOTSPOT] waiting for the rider to turn the hotspot on…")
++            while (subnet == null && System.currentTimeMillis() < deadline) {
++                try { Thread.sleep(1_500) } catch (_: InterruptedException) { return@Thread }
++                if (!PhoneHotspotLink.isCurrent(token)) return@Thread
++                subnet = PhoneHotspotLink.subnets(app).firstOrNull()
++            }
++            val found = subnet
++            main.post {
++                if (!PhoneHotspotLink.isCurrent(token)) return@post
++                if (found == null) {
++                    LogBus.log("[HOTSPOT] no hotspot interface after ${PHONE_HOTSPOT_WAIT_MS / 1000}s")
++                    PhoneHotspotLink.end()
++                    ConnectionState.set(Phase.ERROR, app.getString(R.string.main_phone_hotspot_no_iface))
++                    return@post
+                 }
+-                val subnet = subnets.first()
+                 LogBus.log(
+-                    "[HOTSPOT] using ${subnet.interfaceName} " +
+-                        "${subnet.localAddress.hostAddress}/${subnet.prefixLength}",
++                    "[HOTSPOT] using ${found.interfaceName} " +
++                        "${found.localAddress.hostAddress}/${found.prefixLength}",
+                 )
+-                // Prefer NSD first (works when multicast reaches the tether iface).
+-                val nsd = EasyConnDiscovery.discoverNsd(applicationContext, LogBus::log)
+-                val peer = nsd?.host
+-                    ?: PhoneHotspotScan.findEasyConnPeer(subnet, LogBus::log)
+-                if (peer == null) {
+-                    runOnUiThread {
+-                        ConnectionState.set(Phase.ERROR, getString(R.string.main_phone_hotspot_no_peer))
+-                        Toast.makeText(
+-                            this,
+-                            getString(R.string.main_phone_hotspot_no_peer),
+-                            Toast.LENGTH_LONG,
+-                        ).show()
+-                    }
+-                    return@Thread
+-                }
+-                val bindIp = subnet.localAddress
+-                runOnUiThread {
+-                    WifiGate.cancelNotification(applicationContext)
+-                    if (gateOnAaSteady) {
+-                        LogBus.log(
+-                            "→ hotspot peer ${peer.hostAddress} (waiting for AA); " +
+-                                "bind=${bindIp.hostAddress}",
+-                        )
+-                        BikeLink.markP2pReady(bindIp, peer)
+-                    } else {
+-                        ConnectionState.set(Phase.PXC_CONNECTING)
+-                        LogBus.log("→ hotspot peer ${peer.hostAddress}; starting EasyConn PXC …")
+-                        try {
+-                            (BikeLink.prober ?: prober).start(
+-                                network = null,
+-                                gatewayOverride = peer,
+-                                bindIpOverride = bindIp,
+-                            )
+-                        } catch (e: Exception) {
+-                            LogBus.log("prober start failed: $e")
+-                        }
++                WifiGate.cancelNotification(app)
++                if (gateOnAaSteady) {
++                    BikeLink.markHotspotReady(found.localAddress)
++                } else {
++                    ConnectionState.set(Phase.PXC_CONNECTING)
++                    try {
++                        prober.start(null, bindIpOverride = found.localAddress, phoneHotspot = true)
++                    } catch (e: Exception) {
++                        LogBus.log("prober start failed: $e")
+                     }
+                 }
+-            } catch (e: Exception) {
+-                LogBus.log("[HOTSPOT] failed: $e")
+-                runOnUiThread {
+-                    ConnectionState.set(Phase.ERROR, "hotspot scan failed")
+-                }
+             }
+-        }, "phone-hotspot-scan").apply { isDaemon = true }.start()
++        }, "phone-hotspot-wait").apply { isDaemon = true }.start()
+     }
+ 
+     /** Wi‑Fi Direct Group Owner path (CL‑C450 / some DIRECT- SSIDs / Zontes MAC join). */
+@@ -1760,6 +1781,8 @@ class MainActivity : AppCompatActivity() {
+         /** When set with [EXTRA_START_GPX], join the bike even if not already live. */
+         const val EXTRA_GPX_TO_BIKE = "gpx_to_bike"
+         private const val REQ_BT_FOR_AA = 4
++        /** Time for the rider to type the SSID/password into Android's hotspot settings. */
++        private const val PHONE_HOTSPOT_WAIT_MS = 180_000L
+         /** Latched once an auto-connect attempt actually starts, so it fires only once per process. */
+         @Volatile private var autoConnectStarted = false
+         /** So the "idle/not-in-range" reason is logged once, not on every onResume retry. */
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt b/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt
+index 3236a03..73c6676 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt
+@@ -3,6 +3,7 @@ package dev.zanderp.opencfmoto
+ 
+ import android.text.InputType
+ import android.view.ViewGroup
++import android.widget.CheckBox
+ import android.widget.EditText
+ import android.widget.LinearLayout
+ import android.widget.Toast
+@@ -51,6 +52,12 @@ object ManualWifiPairing {
+         val ssid = field("Wi‑Fi name (SSID)")
+         val pwd = field("Password", password = true)
+         val name = field("Bike name (optional)")
++        val hotspot = CheckBox(activity).apply {
++            setText(R.string.manual_wifi_phone_hotspot)
++            // The rider types the password into Android's hotspot settings, not here.
++            setOnCheckedChangeListener { _, on -> pwd.isEnabled = !on }
++        }
++        col.addView(hotspot)
+ 
+         val dialog = MaterialAlertDialogBuilder(activity)
+             .setTitle("Enter bike Wi‑Fi")
+@@ -64,6 +71,15 @@ object ManualWifiPairing {
+             .create()
+         dialog.setOnShowListener {
+             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
++                if (hotspot.isChecked) {
++                    val h = QrData.buildManualHotspot(
++                        ssid = ssid.text?.toString().orEmpty(),
++                        displayName = name.text?.toString(),
++                    )
++                    dialog.dismiss()
++                    onPaired(h.first, h.second)
++                    return@setOnClickListener
++                }
+                 val built = QrData.buildManual(
+                     ssid = ssid.text?.toString().orEmpty(),
+                     pwd = pwd.text?.toString().orEmpty(),
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotAssist.kt b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotAssist.kt
+index f3ef06b..d48fb4e 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotAssist.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotAssist.kt
+@@ -27,6 +27,7 @@ object PhoneHotspotAssist {
+     private const val PREFS = "opencfmoto_phone_hotspot"
+     private const val KEY_SSID = "dash_hotspot_ssid"
+     private const val KEY_PWD = "dash_hotspot_pwd"
++    private const val KEY_DONE = "setup_done"
+ 
+     data class Creds(val ssid: String, val pwd: String)
+ 
+@@ -38,6 +39,16 @@ object PhoneHotspotAssist {
+         )
+     }
+ 
++    /** True once the rider has been through the dialog — then an active hotspot needs no prompt. */
++    fun isSetupDone(ctx: Context): Boolean =
++        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .getBoolean(KEY_DONE, false)
++
++    fun setSetupDone(ctx: Context, done: Boolean) =
++        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
++            .putBoolean(KEY_DONE, done)
++            .apply()
++
+     fun saveCreds(ctx: Context, ssid: String, pwd: String) {
+         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+             .putString(KEY_SSID, ssid.trim())
+@@ -128,6 +139,7 @@ object PhoneHotspotAssist {
+         val ssid = ssidField.text?.toString().orEmpty().trim()
+         val pwd = pwdField.text?.toString().orEmpty()
+         saveCreds(ctx, ssid, pwd)
++        setSetupDone(ctx, true)
+         if (ssid.isNotEmpty()) {
+             LogBus.log(
+                 "[HOTSPOT] dash hotspot creds noted ssid='$ssid' pwdLen=${pwd.length} — " +
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotLink.kt b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotLink.kt
+new file mode 100644
+index 0000000..40bc337
+--- /dev/null
++++ b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotLink.kt
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++// Copyright (C) 2026 Alexandru <https://alexandru.rocks> and the OpenCfMoto contributors.
++// Part of OpenCfMoto. Free software under the GNU AGPL v3 or later; see LICENSE and NOTICE.
++package dev.zanderp.opencfmoto
++
++import android.content.Context
++import android.net.ConnectivityManager
++import java.net.InetAddress
++
++/**
++ * Session state for phone-hosts-hotspot mode (dash = Wi‑Fi client, e.g. Zontes).
++ *
++ * A hotspot has no [android.net.Network] handle, so [BikeWifi.currentNetwork] stays null for the
++ * whole ride. Anything that asks "is the bike transport up?" must ask here as well.
++ */
++object PhoneHotspotLink {
++
++    /** NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK — literal because minSdk predates it. */
++    private const val CAP_LOCAL_NETWORK = 36
++
++    @Volatile var active = false
++        private set
++    @Volatile private var session = 0
++
++    /** Start a session; the returned token goes stale when a newer one starts or this one ends. */
++    @Synchronized
++    fun begin(): Int {
++        active = true
++        return ++session
++    }
++
++    @Synchronized
++    fun end() {
++        active = false
++        session++
++    }
++
++    fun isCurrent(token: Int): Boolean = active && token == session
++
++    /** Whether connecting to [qr] means waiting on our hotspot instead of joining a network. */
++    fun wantedFor(ctx: Context, qr: QrData): Boolean = wanted(AppSettings.transport(ctx), qr)
++
++    internal fun wanted(transport: WifiTransport, qr: QrData): Boolean =
++        transport == WifiTransport.HOTSPOT || (qr.supportsPhoneHotspot && qr.pwd.isEmpty())
++
++    /** Live hotspot subnets, best guess first; empty while the hotspot is off. */
++    fun subnets(ctx: Context): List<PhoneHotspotScan.Subnet> =
++        PhoneHotspotScan.tetheringSubnets(excluding = clientAddresses(ctx))
++
++    fun isUp(ctx: Context): Boolean = active && subnets(ctx).isNotEmpty()
++
++    /**
++     * Our addresses on networks we are a *client* of (home Wi‑Fi, cellular, VPN). Without this,
++     * home Wi‑Fi or a 10.x carrier address looks just like a hotspot subnet.
++     */
++    private fun clientAddresses(ctx: Context): Set<InetAddress> = try {
++        val cm = ctx.applicationContext
++            .getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
++        @Suppress("DEPRECATION")
++        cm.allNetworks
++            .filterNot { cm.getNetworkCapabilities(it)?.hasCapability(CAP_LOCAL_NETWORK) == true }
++            .flatMap { cm.getLinkProperties(it)?.linkAddresses.orEmpty() }
++            .map { it.address }
++            .toSet()
++    } catch (_: Exception) {
++        emptySet()
++    }
++}
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotScan.kt b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotScan.kt
+index 8c492c1..99a448e 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotScan.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotScan.kt
+@@ -3,18 +3,21 @@
+ // Part of OpenCfMoto. Free software under the GNU AGPL v3 or later; see LICENSE and NOTICE.
+ package dev.zanderp.opencfmoto
+ 
++import java.net.ConnectException
+ import java.net.Inet4Address
+ import java.net.InetAddress
+ import java.net.InetSocketAddress
+ import java.net.NetworkInterface
+ import java.net.Socket
++import java.util.concurrent.Callable
++import java.util.concurrent.Executors
+ import kotlin.math.abs
+ 
+ /**
+  * Find the dash when the **phone** hosts the Wi‑Fi (Zontes / Carbit `action=128` QRs with no
+  * ssid/pwd). Android does not let a third-party app create a hotspot with the SSID/password the
+  * dash prints, so the rider turns tethering on by hand; we only locate the tethering iface and
+- * scan for EasyConn on that subnet.
++ * scan for EasyConn on that subnet. Session state lives in [PhoneHotspotLink].
+  *
+  * Topology (inverted vs SoftAP): phone = gateway on e.g. `192.168.43.1/24`; dash = DHCP client
+  * somewhere on that subnet — no fixed `.1` peer and no [android.net.Network] to bind.
+@@ -22,7 +25,10 @@ import kotlin.math.abs
+ object PhoneHotspotScan {
+ 
+     private val LIKELY_AP_PREFIXES = listOf("ap", "swlan", "wlan1", "softap", "rndis", "tether")
+-    private const val PROBE_CONNECT_MS = 250
++    /** Never a Wi‑Fi hotspot: Wi‑Fi Direct, cellular, VPN and Bluetooth interfaces. */
++    private val NOT_HOTSPOT_PREFIXES = listOf("p2p", "rmnet", "ccmni", "v4-", "tun", "ppp", "bt-pan")
++    private const val PROBE_CONNECT_MS = 300
++    private const val SWEEP_THREADS = 48
+     private val PROBE_PORTS = listOf(10930, 10920, 10921, 10922)
+ 
+     data class Subnet(
+@@ -60,6 +66,7 @@ object PhoneHotspotScan {
+     ): List<Subnet> =
+         interfaces
+             .filter { it.isUp && !it.isLoopback && !it.isPointToPoint }
++            .filterNot { i -> NOT_HOTSPOT_PREFIXES.any { i.name.lowercase().startsWith(it) } }
+             .flatMap { candidate ->
+                 candidate.addresses.mapNotNull { (address, prefixLength) ->
+                     val ipv4 = address as? Inet4Address ?: return@mapNotNull null
+@@ -80,14 +87,13 @@ object PhoneHotspotScan {
+         return if (index < 0) LIKELY_AP_PREFIXES.size else index
+     }
+ 
+-    /** Hosts a dash could hold on [subnet], nearest the phone first (DHCP pool usually follows). */
+-    fun candidateHosts(subnet: Subnet, limit: Int = 48): List<Inet4Address> {
++    /** Every host a dash could hold on [subnet], nearest the phone first. */
++    fun candidateHosts(subnet: Subnet, limit: Int = Int.MAX_VALUE): List<Inet4Address> {
+         val local = subnet.localAddress.address
+         val hostBits = 32 - subnet.prefixLength
+         val size = 1 shl hostBits
+         val localValue = local.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
+-        val mask = if (hostBits == 32) 0 else (-1 shl hostBits)
+-        val network = localValue and mask
++        val network = localValue and (-1 shl hostBits)
+         return (1 until size - 1)
+             .map { offset -> network + offset }
+             .filter { it != localValue }
+@@ -105,28 +111,75 @@ object PhoneHotspotScan {
+             }
+     }
+ 
++    /** A device on the hotspot: [openPorts] may be empty when it answered with "refused". */
++    data class Peer(val host: Inet4Address, val openPorts: List<Int>)
++
+     /**
+-     * Probe nearby hosts for an open EasyConn-ish port. Returns the first responsive peer, or null.
++     * Sweep the whole subnet in parallel for devices that answer on an EasyConn port.
++     *
++     * Android's DHCP server hands out addresses from anywhere in the range, so all hosts are
++     * tried. A host that *refuses* is still reported: it is alive, and its EasyConn endpoint may
++     * be on another port. Peers with an open port come first.
+      */
+-    fun findEasyConnPeer(subnet: Subnet, log: (String) -> Unit): Inet4Address? {
+-        val hosts = candidateHosts(subnet)
+-        log(
+-            "[HOTSPOT] scanning ${hosts.size} hosts on ${subnet.localAddress.hostAddress}/" +
+-                "${subnet.prefixLength} (${subnet.interfaceName}) for EasyConn…",
+-        )
+-        for (host in hosts) {
+-            for (port in PROBE_PORTS) {
+-                try {
+-                    Socket().use { s ->
+-                        s.connect(InetSocketAddress(host, port), PROBE_CONNECT_MS)
+-                        log("[HOTSPOT] peer ${host.hostAddress}:$port open")
+-                        return host
+-                    }
+-                } catch (_: Exception) {
++    fun sweep(
++        subnet: Subnet,
++        hosts: List<Inet4Address> = candidateHosts(subnet),
++        ports: List<Int> = PROBE_PORTS,
++        connectMs: Int = PROBE_CONNECT_MS,
++    ): List<Peer> {
++        val pool = Executors.newFixedThreadPool(SWEEP_THREADS) { r ->
++            Thread(r, "hotspot-sweep").apply { isDaemon = true }
++        }
++        return try {
++            hosts.map { host ->
++                pool.submit(Callable { probeHost(subnet.localAddress, host, ports, connectMs) })
++            }.mapNotNull { runCatching { it.get() }.getOrNull() }
++                .sortedBy { if (it.openPorts.isEmpty()) 1 else 0 }
++        } finally {
++            pool.shutdownNow()
++        }
++    }
++
++    /** Diagnostic: every open TCP port in [ports] on one host of our own hotspot. */
++    fun openPorts(subnet: Subnet, host: Inet4Address, ports: IntRange = 1..20_000): List<Int> =
++        ports.chunked(100).let { chunks ->
++            val pool = Executors.newFixedThreadPool(SWEEP_THREADS) { r ->
++                Thread(r, "hotspot-sweep").apply { isDaemon = true }
++            }
++            try {
++                chunks.map { chunk ->
++                    pool.submit(
++                        Callable { probeHost(subnet.localAddress, host, chunk, PROBE_CONNECT_MS) },
++                    )
++                }.flatMap { f -> runCatching { f.get() }.getOrNull()?.openPorts.orEmpty() }.sorted()
++            } finally {
++                pool.shutdownNow()
++            }
++        }
++
++    private fun probeHost(
++        local: Inet4Address,
++        host: Inet4Address,
++        ports: List<Int>,
++        connectMs: Int,
++    ): Peer? {
++        val open = ArrayList<Int>()
++        var alive = false
++        for (port in ports) {
++            try {
++                Socket().use { s ->
++                    // Source = hotspot address, so the probe cannot leave via cellular.
++                    s.bind(InetSocketAddress(local, 0))
++                    s.connect(InetSocketAddress(host, port), connectMs)
+                 }
++                open.add(port)
++                alive = true
++            } catch (e: ConnectException) {
++                // "Host unreachable" is a ConnectException too on some Android builds.
++                if (e.message?.contains("refused", ignoreCase = true) == true) alive = true
++            } catch (_: Exception) {
+             }
+         }
+-        log("[HOTSPOT] no EasyConn peer found on tether subnet")
+-        return null
++        return if (alive) Peer(host, open) else null
+     }
+ }
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/QrData.kt b/app/src/main/java/dev/zanderp/opencfmoto/QrData.kt
+index 47380e5..f17e9fc 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/QrData.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/QrData.kt
+@@ -2,6 +2,7 @@ package dev.zanderp.opencfmoto
+ 
+ import android.net.Uri
+ import java.net.URLDecoder
++import java.net.URLEncoder
+ import java.nio.charset.StandardCharsets
+ 
+ /**
+@@ -267,6 +268,20 @@ data class QrData(
+             }
+         }
+ 
++        /**
++         * Synthetic pairing URL for a dash that joins the phone's own hotspot and shows no usable
++         * QR (Zontes). [ssid] is the hotspot name, for display only. No password goes in: an
++         * empty one is what routes Connect to phone-hotspot mode.
++         */
++        fun buildManualHotspot(ssid: String, displayName: String? = null): Pair<String, QrData> {
++            fun enc(v: String) = URLEncoder.encode(v, StandardCharsets.UTF_8.name())
++            val s = ssid.trim()
++            val name = displayName?.trim()?.takeIf { it.isNotEmpty() }
++                ?: s.ifEmpty { "Phone hotspot" }
++            val raw = "http://manual.opencfmoto.local/?ssid=${enc(s)}&action=128&name=${enc(name)}"
++            return raw to checkNotNull(parse(raw))
++        }
++
+         /**
+          * Synthetic pairing URL for bikes that show SSID + password (e.g. Benelli TRK) instead of
+          * a scannable Carbit QR. [action]=1 → SoftAP path (not Wi‑Fi Direct).
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt b/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt
+index 9959d97..033afe5 100644
+--- a/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt
++++ b/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt
+@@ -199,6 +199,7 @@ class SetupActivity : AppCompatActivity() {
+         findViewById<MaterialButton>(R.id.transport_auto).setOnClickListener { setTransport(WifiTransport.AUTO) }
+         findViewById<MaterialButton>(R.id.transport_ap).setOnClickListener { setTransport(WifiTransport.AP) }
+         findViewById<MaterialButton>(R.id.transport_p2p).setOnClickListener { setTransport(WifiTransport.P2P) }
++        findViewById<MaterialButton>(R.id.transport_hotspot).setOnClickListener { setTransport(WifiTransport.HOTSPOT) }
+         findViewById<MaterialButton>(R.id.secrets_on).setOnClickListener { setSecrets(true) }
+         findViewById<MaterialButton>(R.id.secrets_off).setOnClickListener { setSecrets(false) }
+         findViewById<MaterialButton>(R.id.telemetry_on).setOnClickListener { setTelemetry(true) }
+@@ -604,7 +605,8 @@ class SetupActivity : AppCompatActivity() {
+         highlight(transport,
+             R.id.transport_auto to WifiTransport.AUTO,
+             R.id.transport_ap to WifiTransport.AP,
+-            R.id.transport_p2p to WifiTransport.P2P)
++            R.id.transport_p2p to WifiTransport.P2P,
++            R.id.transport_hotspot to WifiTransport.HOTSPOT)
+         val secrets = AppSettings.includeSecretsInLogs(this)
+         findViewById<android.widget.TextView>(R.id.secrets_desc).text =
+             if (secrets) getString(R.string.setup_secrets_on_desc)
+diff --git a/app/src/main/res/layout/activity_setup.xml b/app/src/main/res/layout/activity_setup.xml
+index e470cb8..5c9db97 100644
+--- a/app/src/main/res/layout/activity_setup.xml
++++ b/app/src/main/res/layout/activity_setup.xml
+@@ -1757,6 +1757,14 @@
+                         android:text="@string/setup_p2p" />
+                 </LinearLayout>
+ 
++                <com.google.android.material.button.MaterialButton
++                    android:id="@+id/transport_hotspot"
++                    style="@style/Widget.OpenCfMoto.Segment"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="4dp"
++                    android:text="@string/setup_phone_hotspot" />
++
+                 <TextView
+                     android:layout_width="match_parent"
+                     android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values-es/strings.xml b/app/src/main/res/values-es/strings.xml
+index f99792a..9ff34ef 100644
+--- a/app/src/main/res/values-es/strings.xml
++++ b/app/src/main/res/values-es/strings.xml
+@@ -583,4 +583,8 @@
+     <string name="setup_anonymous_telemetry_on">Activado — pings y fallos anónimos</string>
+     <string name="setup_anonymous_telemetry_off">Desactivado — no se sube nada</string>
+     <string name="setup_anonymous_id">Id anónimo: %1$s</string>
++    <string name="setup_phone_hotspot">Punto de acceso del teléfono (la moto se conecta a ti)</string>
++    <string name="main_phone_hotspot_off">El punto de acceso está apagado: actívalo para continuar</string>
++    <string name="main_phone_hotspot_listening">Punto de acceso activo, esperando a que se conecte la moto…</string>
++    <string name="manual_wifi_phone_hotspot">La moto se conecta al punto de acceso de mi teléfono (p. ej. Zontes)</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 234ef73..2a6c2f7 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -637,4 +637,8 @@
+     <string name="setup_anonymous_telemetry_on">On — anonymous pings &amp; crash reports</string>
+     <string name="setup_anonymous_telemetry_off">Off — nothing uploaded</string>
+     <string name="setup_anonymous_id">Anonymous id: %1$s</string>
++    <string name="setup_phone_hotspot">Phone hotspot (bike joins your phone)</string>
++    <string name="main_phone_hotspot_off">Phone hotspot is off — turn it on to continue</string>
++    <string name="main_phone_hotspot_listening">Phone hotspot is on, waiting for the bike to join…</string>
++    <string name="manual_wifi_phone_hotspot">The bike joins my phone\'s hotspot (e.g. Zontes)</string>
+ </resources>
+diff --git a/app/src/test/java/dev/zanderp/opencfmoto/AndroidAutoServiceTest.kt b/app/src/test/java/dev/zanderp/opencfmoto/AndroidAutoServiceTest.kt
+index c5238c0..e71e842 100644
+--- a/app/src/test/java/dev/zanderp/opencfmoto/AndroidAutoServiceTest.kt
++++ b/app/src/test/java/dev/zanderp/opencfmoto/AndroidAutoServiceTest.kt
+@@ -11,5 +11,7 @@ class AndroidAutoServiceTest {
+         assertTrue(AndroidAutoService.bikeTransportConnected(true, false))
+         assertTrue(AndroidAutoService.bikeTransportConnected(false, true))
+         assertTrue(AndroidAutoService.bikeTransportConnected(true, true))
++        // Phone hotspot (Zontes): no AP/P2P network exists, but the link is up — must not park AA.
++        assertTrue(AndroidAutoService.bikeTransportConnected(false, false, hotspotUp = true))
+     }
+ }
+diff --git a/app/src/test/java/dev/zanderp/opencfmoto/PhoneHotspotScanTest.kt b/app/src/test/java/dev/zanderp/opencfmoto/PhoneHotspotScanTest.kt
+index 2a00db3..e49ba6c 100644
+--- a/app/src/test/java/dev/zanderp/opencfmoto/PhoneHotspotScanTest.kt
++++ b/app/src/test/java/dev/zanderp/opencfmoto/PhoneHotspotScanTest.kt
+@@ -5,6 +5,7 @@ import org.junit.Assert.assertTrue
+ import org.junit.Test
+ import java.net.Inet4Address
+ import java.net.InetAddress
++import java.net.ServerSocket
+ 
+ class PhoneHotspotScanTest {
+     @Test
+@@ -29,6 +30,44 @@ class PhoneHotspotScanTest {
+         assertTrue(hosts.none { it.hostAddress == "192.168.43.1" })
+     }
+ 
++    @Test
++    fun candidateHostsCoverWholeSubnet() {
++        val hosts = PhoneHotspotScan.candidateHosts(subnet("192.168.43.1")).map { it.hostAddress }
++        assertEquals(253, hosts.size)
++        assertTrue("192.168.43.254" in hosts)
++    }
++
++    @Test
++    fun ignoresCellularP2pAndClientNetworks() {
++        val home = iface("wlan0", "192.168.1.10", 24)
++        val subnets = PhoneHotspotScan.tetheringSubnets(
++            listOf(
++                iface("rmnet_data0", "10.20.30.41", 30),
++                iface("p2p-wlan0-0", "192.168.49.1", 24),
++                home,
++            ),
++            excluding = setOf(home.addresses.first().first),
++        )
++        assertTrue(subnets.isEmpty())
++    }
++
++    @Test
++    fun sweepFindsOpenPeerFirstAndKeepsRefusingOnes() {
++        val dash = InetAddress.getByName("127.0.0.200") as Inet4Address
++        val other = InetAddress.getByName("127.0.0.3") as Inet4Address
++        ServerSocket(0, 5, dash).use { server ->
++            val peers = PhoneHotspotScan.sweep(
++                subnet("127.0.0.1"), hosts = listOf(other, dash), ports = listOf(server.localPort),
++            )
++            assertEquals(listOf(dash, other), peers.map { it.host })
++            assertEquals(listOf(server.localPort), peers.first().openPorts)
++            assertTrue(peers.last().openPorts.isEmpty())
++        }
++    }
++
++    private fun subnet(ip: String) =
++        PhoneHotspotScan.Subnet(InetAddress.getByName(ip) as Inet4Address, 24, "ap0")
++
+     private fun iface(name: String, ip: String, prefix: Int) =
+         PhoneHotspotScan.InterfaceSnapshot(
+             name = name,
+diff --git a/app/src/test/java/dev/zanderp/opencfmoto/QrDataTest.kt b/app/src/test/java/dev/zanderp/opencfmoto/QrDataTest.kt
+index 03a304e..95a6a91 100644
+--- a/app/src/test/java/dev/zanderp/opencfmoto/QrDataTest.kt
++++ b/app/src/test/java/dev/zanderp/opencfmoto/QrDataTest.kt
+@@ -60,6 +60,26 @@ class QrDataTest {
+         assertTrue(qr.pwd.isEmpty())
+     }
+ 
++    @Test
++    fun manualHotspotRoutesToPhoneHotspot() {
++        val (raw, qr) = QrData.buildManualHotspot("Mi Moto & Yo", "Zontes 368G")
++        assertEquals(qr, QrData.parse(raw)) // survives being saved in the Garage
++        assertEquals("Mi Moto & Yo", qr.ssid)
++        assertEquals("Zontes 368G", qr.name)
++        assertTrue(PhoneHotspotLink.wanted(WifiTransport.AUTO, qr))
++        assertEquals("Phone hotspot", QrData.buildManualHotspot("").second.name)
++    }
++
++    @Test
++    fun hotspotModeOnlyWhenAskedForOrNoPassword() {
++        val softAp = QrData.parse("http://x/?ssid=CFMOTO-1&pwd=secret&action=1")!!
++        assertFalse(PhoneHotspotLink.wanted(WifiTransport.AUTO, softAp))
++        assertTrue(PhoneHotspotLink.wanted(WifiTransport.HOTSPOT, softAp))
++        // Bit7 next to real credentials keeps joining the dash, as before.
++        val both = QrData.parse("http://x/?ssid=ZT5G&pwd=secret&action=129")!!
++        assertFalse(PhoneHotspotLink.wanted(WifiTransport.AUTO, both))
++    }
++
+     @Test
+     fun parsesCarbitTokenQr() {
+         val qr = QrData.parse("CARBITDC0D3024876D")

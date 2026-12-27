@@ -1,0 +1,67 @@
+# Compila OpenCfMoto con el modo hotspot para Zontes y publica el APK en "Releases".
+# Necesita el archivo zontes-hotspot.patch en la raíz de este repositorio.
+name: APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Bajar este repositorio
+        uses: actions/checkout@v5
+        with:
+          path: parche
+
+      - name: Bajar OpenCfMoto 2.0.18
+        uses: actions/checkout@v5
+        with:
+          repository: zanderp/open-cfmoto
+          ref: 0abbe2a70119d6dd46ac6b8a0715ff267fcdb316
+          path: app
+          persist-credentials: false
+
+      - name: Aplicar el parche
+        working-directory: app
+        run: git apply --verbose ../parche/zontes-hotspot.patch
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # Guarda la firma para que las próximas versiones se instalen encima de esta.
+      - uses: actions/cache@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: firma-debug
+
+      - name: Compilar
+        working-directory: app
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/OpenCfMoto-Zontes.apk"
+
+      - name: Publicar el APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "prueba-${{ github.run_number }}" OpenCfMoto-Zontes.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "OpenCfMoto Zontes, prueba ${{ github.run_number }}" \
+            --notes "OpenCfMoto 2.0.18 + zontes-hotspot.patch. Código original: https://github.com/zanderp/open-cfmoto (AGPL-3.0)"
+
+      - name: Tests del modo hotspot
+        continue-on-error: true
+        working-directory: app
+        run: >
+          ./gradlew testDebugUnitTest --no-daemon
+          --tests '*PhoneHotspotScanTest' --tests '*QrDataTest' --tests '*AndroidAutoServiceTest'
