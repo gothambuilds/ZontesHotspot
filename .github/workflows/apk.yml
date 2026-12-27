@@ -1,9 +1,10 @@
-# Compila OpenCfMoto con el modo hotspot para Zontes y publica el APK en "Releases".
-# Necesita el archivo zontes-hotspot.patch en la raíz de este repositorio.
+# Builds OpenCfMoto with zontes-hotspot.patch and publishes the APK in Releases.
 name: APK
 
 on:
   push:
+    branches: [main]
+    paths: [zontes-hotspot.patch, .github/workflows/apk.yml]
   workflow_dispatch:
 
 permissions:
@@ -14,15 +15,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      # Sin esto, en los servidores de GitHub la firma se crea en otra carpeta y no se guarda.
+      # Otherwise GitHub runners create the signing key elsewhere and it is not cached.
       ANDROID_USER_HOME: /home/runner/.android
     steps:
-      - name: Bajar este repositorio
+      - name: Check out this repository
         uses: actions/checkout@v5
         with:
-          path: parche
+          path: patch
 
-      - name: Bajar OpenCfMoto 2.0.18
+      - name: Check out OpenCfMoto 2.0.18
         uses: actions/checkout@v5
         with:
           repository: zanderp/open-cfmoto
@@ -30,29 +31,29 @@ jobs:
           path: app
           persist-credentials: false
 
-      - name: Aplicar el parche
+      - name: Apply the patch
         working-directory: app
-        run: git apply --verbose ../parche/zontes-hotspot.patch
+        run: git apply --verbose ../patch/zontes-hotspot.patch
 
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
-      # Guarda la firma para que las próximas versiones se instalen encima de esta.
+      # Keeps the signing key, so new builds install over older ones.
       - uses: actions/cache@v5
         with:
           path: /home/runner/.android/debug.keystore
           key: firma-zontes
 
-      - name: Crear la firma si no existe
+      - name: Create the signing key if missing
         run: |
           mkdir -p "$ANDROID_USER_HOME"
           test -f "$ANDROID_USER_HOME/debug.keystore" || keytool -genkeypair -keystore "$ANDROID_USER_HOME/debug.keystore" \
             -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Compilar
+      - name: Build
         working-directory: app
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
@@ -60,16 +61,16 @@ jobs:
           ./gradlew assembleDebug --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/OpenCfMoto-Zontes.apk"
 
-      - name: Publicar el APK
+      - name: Publish the APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "prueba-${{ github.run_number }}" OpenCfMoto-Zontes.apk \
+          gh release create "build-${{ github.run_number }}" OpenCfMoto-Zontes.apk \
             --repo "$GITHUB_REPOSITORY" \
-            --title "OpenCfMoto Zontes, prueba ${{ github.run_number }}" \
-            --notes "OpenCfMoto 2.0.18 + zontes-hotspot.patch. Código original: https://github.com/zanderp/open-cfmoto (AGPL-3.0)"
+            --title "OpenCfMoto for Zontes, build ${{ github.run_number }}" \
+            --notes "OpenCfMoto 2.0.18 (https://github.com/zanderp/open-cfmoto, commit 0abbe2a) with zontes-hotspot.patch from this repository. AGPL-3.0-or-later. See the README for setup."
 
-      - name: Tests del modo hotspot
+      - name: Hotspot mode tests
         continue-on-error: true
         working-directory: app
         run: >
