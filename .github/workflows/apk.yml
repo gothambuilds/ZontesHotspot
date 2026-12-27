@@ -13,6 +13,9 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      # Sin esto, en los servidores de GitHub la firma se crea en otra carpeta y no se guarda.
+      ANDROID_USER_HOME: /home/runner/.android
     steps:
       - name: Bajar este repositorio
         uses: actions/checkout@v5
@@ -39,8 +42,15 @@ jobs:
       # Guarda la firma para que las próximas versiones se instalen encima de esta.
       - uses: actions/cache@v5
         with:
-          path: ~/.android/debug.keystore
-          key: firma-debug
+          path: /home/runner/.android/debug.keystore
+          key: firma-zontes
+
+      - name: Crear la firma si no existe
+        run: |
+          mkdir -p "$ANDROID_USER_HOME"
+          test -f "$ANDROID_USER_HOME/debug.keystore" || keytool -genkeypair -keystore "$ANDROID_USER_HOME/debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Compilar
         working-directory: app
