@@ -243,10 +243,10 @@ index 4dc9f5d..afbbe5e 100644
                  Issue(
                      id = "wifi",
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt b/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
-index 72806cc..94655d9 100644
+index 72806cc..88c4fd8 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
-@@ -42,10 +42,25 @@ class EasyConnProber(
+@@ -42,10 +42,28 @@ class EasyConnProber(
          const val PORT_PXC_CTRL   = 10922   // PXCService ctrl (channel selects + CLIENT_INFO)
          const val BIKE_PROBE_PORT = 10930   // bike's EasyConn mDNS/probe endpoint
          const val SPOOFED_PACKAGE = "com.cfmoto.cfmotointernational"
@@ -269,10 +269,13 @@ index 72806cc..94655d9 100644
          private const val MAX_RECONNECT_ATTEMPTS = 20
 +        /** Hotspot search passes (~20s each with NSD) before hinting that the dash isn't there. */
 +        private const val HOTSPOT_HINT_ROUND = 3
++        /** Linked but no video requested: redo the link after this long (doubles up to the max). */
++        private const val RELINK_NO_VIDEO_MS = 20_000L
++        private const val RELINK_NO_VIDEO_MAX_MS = 80_000L
          /** Proactive PXC heartbeat interval on each :10922 channel socket (CAR_CTRL + CAR_DATA). */
          private const val PXC_HEARTBEAT_INTERVAL_MS = 2000L
  
-@@ -112,6 +127,13 @@ class EasyConnProber(
+@@ -112,6 +130,13 @@ class EasyConnProber(
      // force a clean reconnect by dropping them (which trips the existing onAllConnectionsClosed path).
      private val activeClients = java.util.Collections.synchronizedList(ArrayList<Socket>())
  
@@ -286,7 +289,7 @@ index 72806cc..94655d9 100644
      // Auto-reconnect: the phone keeps listening on all three ports for the whole session, so if the
      // dash drops the link while Wi-Fi is still up we just re-send the mDNS probe to invite it back —
      // no user Stop/Start. Retained connection params + a live-connection counter drive this.
-@@ -127,11 +149,14 @@ class EasyConnProber(
+@@ -127,11 +152,14 @@ class EasyConnProber(
       * @param gatewayOverride when set (Wi‑Fi Direct P2P path), use this bike GO IP instead of
       *   resolving from [Network] link properties — P2P often has no default route.
       * @param bindIpOverride phone's P2P interface address when there is no [Network] to bind.
@@ -301,7 +304,7 @@ index 72806cc..94655d9 100644
      ) {
          if (running) {
              // Mode switches (AA↔Map↔Mirror) must never no-op on a half-dead session
-@@ -146,12 +171,13 @@ class EasyConnProber(
+@@ -146,12 +174,13 @@ class EasyConnProber(
          reconnectAttempts = 0
          liveConns.set(0)
          this.network = network
@@ -317,7 +320,7 @@ index 72806cc..94655d9 100644
              log(
                  "could not resolve bike gateway IP; aborting" +
                      (if (network != null) " — if Wi‑Fi is up, open MotoPlay / show the pairing QR on the dash"
-@@ -161,7 +187,7 @@ class EasyConnProber(
+@@ -161,7 +190,7 @@ class EasyConnProber(
          }
          this.myIp = myIp
          this.bikeIp = bikeIp
@@ -326,7 +329,7 @@ index 72806cc..94655d9 100644
  
          running = true
          acquireMulticastLock()
-@@ -219,8 +245,13 @@ class EasyConnProber(
+@@ -219,8 +248,13 @@ class EasyConnProber(
          }
  
          // 2. Discover EasyConn (NSD → :10930 wake → nearby port scan), then MDNS_RESPOND.
@@ -342,7 +345,7 @@ index 72806cc..94655d9 100644
          }
          startHeartbeatLog()
          stitchExec = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
-@@ -295,6 +326,7 @@ class EasyConnProber(
+@@ -295,6 +329,7 @@ class EasyConnProber(
  
      fun stop() {
          running = false
@@ -350,7 +353,7 @@ index 72806cc..94655d9 100644
          probed = false
          everConnected = false
          reprobing = false
-@@ -447,6 +479,147 @@ class EasyConnProber(
+@@ -447,6 +482,162 @@ class EasyConnProber(
          }
      }
  
@@ -372,12 +375,27 @@ index 72806cc..94655d9 100644
 +
 +        var round = 0
 +        var hotspotOff = false
++        var linkedSince = 0L
++        var relinkAfterMs = RELINK_NO_VIDEO_MS
 +        while (alive()) {
 +            if (linked()) {
 +                round = 0
++                val now = System.currentTimeMillis()
++                if (linkedSince == 0L) linkedSince = now
++                if (framesSent > 0) {
++                    relinkAfterMs = RELINK_NO_VIDEO_MS
++                } else if (now - linkedSince > relinkAfterMs) {
++                    // Seen on a Zontes 310 T2 after a drop: the control channels came back but the
++                    // dash never asked for video again. Redo the link, less often each time.
++                    log("[HOTSPOT] linked ${(now - linkedSince) / 1000}s without video — redoing the link")
++                    relinkAfterMs = (relinkAfterMs * 2).coerceAtMost(RELINK_NO_VIDEO_MAX_MS)
++                    linkedSince = 0L
++                    forceReconnect()
++                }
 +                if (!pause(2_000)) return
 +                continue
 +            }
++            linkedSince = 0L
 +            val subnets = PhoneHotspotLink.subnets(context)
 +            val subnet = subnets.firstOrNull { it.localAddress == myIp }
 +            if (subnet == null) {
@@ -498,7 +516,7 @@ index 72806cc..94655d9 100644
      /** Try MOTOMORINI Yunmo TCP after EasyConn discovery fails. */
      private fun tryYunmoFallback(bikeIp: Inet4Address, network: Network?): Boolean {
          if (!running) return false
-@@ -488,6 +661,7 @@ class EasyConnProber(
+@@ -488,6 +679,7 @@ class EasyConnProber(
          myIp: Inet4Address,
          network: Network?,
          attempts: Int,
@@ -506,7 +524,7 @@ index 72806cc..94655d9 100644
      ) {
          var attempt = 0
          while (running && attempt < attempts && !probed) {
-@@ -501,7 +675,7 @@ class EasyConnProber(
+@@ -501,7 +693,7 @@ class EasyConnProber(
                  sock.connect(InetSocketAddress(host, port), 3000)
                  sock.soTimeout = 5000
  
@@ -515,7 +533,7 @@ index 72806cc..94655d9 100644
                  log("[PROBE] -> MDNS_RESPOND (0x70000010) $json")
                  PxcFrame(PxcFrame.CMD_MDNS_RESPOND, json.toByteArray(Charsets.UTF_8))
                      .write(sock.getOutputStream())
-@@ -587,8 +761,8 @@ class EasyConnProber(
+@@ -587,8 +779,8 @@ class EasyConnProber(
          return s
      }
  
@@ -526,7 +544,7 @@ index 72806cc..94655d9 100644
  
      private fun spawnAccept(port: Int, server: ServerSocket) =
          thread(name = "ec-accept-$port", isDaemon = true) {
-@@ -619,6 +793,15 @@ class EasyConnProber(
+@@ -619,6 +811,15 @@ class EasyConnProber(
       */
      private fun onAllConnectionsClosed() {
          if (!running || !everConnected || reprobing) return
@@ -1614,7 +1632,7 @@ index 9959d97..f785b02 100644
          findViewById<android.widget.TextView>(R.id.secrets_desc).text =
              if (secrets) getString(R.string.setup_secrets_on_desc)
 diff --git a/app/src/main/res/layout/activity_setup.xml b/app/src/main/res/layout/activity_setup.xml
-index e470cb8..954fc6d 100644
+index e470cb8..65936bc 100644
 --- a/app/src/main/res/layout/activity_setup.xml
 +++ b/app/src/main/res/layout/activity_setup.xml
 @@ -1277,6 +1277,50 @@
@@ -1662,7 +1680,7 @@ index e470cb8..954fc6d 100644
 +                        android:layout_height="wrap_content"
 +                        android:layout_marginStart="4dp"
 +                        android:layout_weight="1"
-+                        android:text="@string/gpx_off" />
++                        android:text="@string/res_off" />
 +                </LinearLayout>
 +
                  <!-- Auto-recovery -->
