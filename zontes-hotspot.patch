@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index 79c53a6..866a20e 100644
+index 79c53a6..d4013cc 100644
 --- a/README.md
 +++ b/README.md
 @@ -76,6 +76,7 @@ CFMoto · Voge · Morini · Morbidelli · QJ Motor · Rieju · UM · Wmoto · GO
@@ -10,7 +10,7 @@ index 79c53a6..866a20e 100644
  | 🖼️ **Screen margins** | Dedicated page — inset Android Auto from top/bottom/left/right (e.g. blank the 800NK Advanced MotoPlay pull-down). |
  | 🏍️ **Garage (multiple bikes)** | Name + photo per bike; each keeps its own display, resolution, power, and button settings. |
  | 🛰️ **Trip computer + ride logging** | Live speed/distance/duration from GPS, auto-logs every ride, day calendar of saved trips, route thumbnails, **Export GPX**. |
-@@ -309,6 +310,25 @@ Android Auto only supports a fixed set of resolutions, and dashes come in differ
+@@ -309,6 +310,27 @@ Android Auto only supports a fixed set of resolutions, and dashes come in differ
  > HD is sharper but heavier and can black-screen on some dashes — drop to a smaller size or Auto if
  > that happens.
  
@@ -30,6 +30,8 @@ index 79c53a6..866a20e 100644
 +**Rooted phone?** Turn on **Setup → Automatic start with root**: Connect then starts the Android Auto
 +head unit server and the hotspot by itself, and Stop turns the hotspot off again.
 +
++When the dash has been gone for 10 minutes (bike switched off), everything stops by itself.
++
 +The app listens on the hotspot interface (`10920`–`10922`) and searches it for the dash until you tap
 +**Stop**. If it doesn't link, **Share Logs** and look for the `[HOTSPOT]` lines.
 +
@@ -37,7 +39,7 @@ index 79c53a6..866a20e 100644
  
  Switch the dash map between light and dark to match the light. Set it from **Setup ▸ Map theme**, the
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt b/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt
-index 01d839b..8efb77b 100644
+index 01d839b..3860930 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/AndroidAutoService.kt
 @@ -59,6 +59,8 @@ class AndroidAutoService : Service() {
@@ -49,9 +51,19 @@ index 01d839b..8efb77b 100644
      private var watchdogStarted = false
  
      override fun onBind(intent: Intent?): IBinder? = null
-@@ -165,6 +167,15 @@ class AndroidAutoService : Service() {
+@@ -164,7 +166,25 @@ class AndroidAutoService : Service() {
+      */
      private fun tickReconnectSupervisor() {
          if (ConnectionState.phase == Phase.STREAMING) sawStream = true
++        // Our own hotspot stays up when the bike is switched off, so nothing else would notice.
++        if (isRunning && !aaParked && !GpxSession.active &&
++            PhoneHotspotLink.dashMissingMs() > DASH_GONE_MS
++        ) {
++            LogBus.log("[HOTSPOT] no sign of the dash for ${DASH_GONE_MS / 60_000} min — stopping to save battery")
++            MainActivity.rearmAutoConnect()
++            fullTeardown()
++            return
++        }
          if (!AppSettings.autoRecovery(this)) return
 +        // No network callback exists for our own hotspot, so poll for it coming back while parked.
 +        if (isRunning && aaParked && PhoneHotspotLink.isUp(this)) {
@@ -65,7 +77,7 @@ index 01d839b..8efb77b 100644
          if (!isRunning || aaParked || !sawStream) return
          // Never tear down while the Map / GPX Presentation is live — backgrounding or a brief
          // Wi‑Fi blip must not kill the dash map (wake lock + VirtualDisplay stay up).
-@@ -176,7 +187,8 @@ class AndroidAutoService : Service() {
+@@ -176,7 +196,8 @@ class AndroidAutoService : Service() {
          // Only park for a real Wi-Fi outage — a dash-only drop with Wi-Fi still up is the prober's job.
          val apConnected = BikeWifi.currentNetwork != null
          val p2pConnected = BikeWifiP2p.isConnected
@@ -75,7 +87,7 @@ index 01d839b..8efb77b 100644
              if (AppSettings.keepWifiAfterDisconnect(this)) {
                  wifiDownSince = 0L
                  return
-@@ -184,12 +196,12 @@ class AndroidAutoService : Service() {
+@@ -184,12 +205,12 @@ class AndroidAutoService : Service() {
              val now = System.currentTimeMillis()
              if (wifiDownSince == 0L) {
                  wifiDownSince = now
@@ -90,7 +102,7 @@ index 01d839b..8efb77b 100644
              }
              wifiDownSince = 0L
          }
-@@ -228,6 +240,7 @@ class AndroidAutoService : Service() {
+@@ -228,6 +249,7 @@ class AndroidAutoService : Service() {
      private fun parkAa() {
          if (aaParked) return
          aaParked = true
@@ -98,7 +110,7 @@ index 01d839b..8efb77b 100644
          LogBus.log("[AA] bike Wi-Fi gone > ${GRACE_MS / 1000}s — parking Android Auto to save battery; watching for the bike")
          ConnectionState.set(Phase.WAITING_FOR_BIKE, "will resume when the bike is back")
          tearDownAaKeepService()
-@@ -266,7 +279,9 @@ class AndroidAutoService : Service() {
+@@ -266,7 +288,9 @@ class AndroidAutoService : Service() {
              LogBus.log("→ Android Auto video is live (resume)")
              BikeLink.markAaVideoSteady()
          }
@@ -109,12 +121,15 @@ index 01d839b..8efb77b 100644
          dev.zanderp.opencfmoto.aa.AaSelfMode.trigger(applicationContext, log = LogBus::log)
  
          // If AA can't self-start from the background (BAL), retry once then hand off to the foreground.
-@@ -699,8 +714,11 @@ class AndroidAutoService : Service() {
+@@ -699,8 +723,14 @@ class AndroidAutoService : Service() {
          private const val GRACE_MS = 180_000L          // SoftAP blinks; 60s was parking mid-ride
          private const val RESUME_STEADY_TIMEOUT_MS = 12_000L // wait for AA video before falling back
  
 -        internal fun bikeTransportConnected(apConnected: Boolean, p2pConnected: Boolean): Boolean =
 -            apConnected || p2pConnected
++        /** Phone-hotspot mode: bike gone this long → full stop. Long enough for a fuel stop. */
++        private const val DASH_GONE_MS = 10 * 60_000L
++
 +        internal fun bikeTransportConnected(
 +            apConnected: Boolean,
 +            p2pConnected: Boolean,
@@ -243,7 +258,7 @@ index 4dc9f5d..afbbe5e 100644
                  Issue(
                      id = "wifi",
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt b/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
-index 72806cc..88c4fd8 100644
+index 72806cc..011bb3a 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/EasyConnProber.kt
 @@ -42,10 +42,28 @@ class EasyConnProber(
@@ -353,7 +368,7 @@ index 72806cc..88c4fd8 100644
          probed = false
          everConnected = false
          reprobing = false
-@@ -447,6 +482,162 @@ class EasyConnProber(
+@@ -447,6 +482,164 @@ class EasyConnProber(
          }
      }
  
@@ -382,6 +397,7 @@ index 72806cc..88c4fd8 100644
 +                round = 0
 +                val now = System.currentTimeMillis()
 +                if (linkedSince == 0L) linkedSince = now
++                PhoneHotspotLink.dashSeen()
 +                if (framesSent > 0) {
 +                    relinkAfterMs = RELINK_NO_VIDEO_MS
 +                } else if (now - linkedSince > relinkAfterMs) {
@@ -456,6 +472,7 @@ index 72806cc..88c4fd8 100644
 +        keepGoing: () -> Boolean,
 +    ) {
 +        val peers = PhoneHotspotScan.sweep(subnet)
++        if (peers.any { BIKE_PROBE_PORT in it.openPorts }) PhoneHotspotLink.dashSeen()
 +        if (round <= 3 || round % 10 == 0 || peers.isNotEmpty()) {
 +            log(
 +                "[HOTSPOT] sweep #$round ${subnet.interfaceName} " +
@@ -516,7 +533,7 @@ index 72806cc..88c4fd8 100644
      /** Try MOTOMORINI Yunmo TCP after EasyConn discovery fails. */
      private fun tryYunmoFallback(bikeIp: Inet4Address, network: Network?): Boolean {
          if (!running) return false
-@@ -488,6 +679,7 @@ class EasyConnProber(
+@@ -488,6 +681,7 @@ class EasyConnProber(
          myIp: Inet4Address,
          network: Network?,
          attempts: Int,
@@ -524,7 +541,7 @@ index 72806cc..88c4fd8 100644
      ) {
          var attempt = 0
          while (running && attempt < attempts && !probed) {
-@@ -501,7 +693,7 @@ class EasyConnProber(
+@@ -501,7 +695,7 @@ class EasyConnProber(
                  sock.connect(InetSocketAddress(host, port), 3000)
                  sock.soTimeout = 5000
  
@@ -533,7 +550,7 @@ index 72806cc..88c4fd8 100644
                  log("[PROBE] -> MDNS_RESPOND (0x70000010) $json")
                  PxcFrame(PxcFrame.CMD_MDNS_RESPOND, json.toByteArray(Charsets.UTF_8))
                      .write(sock.getOutputStream())
-@@ -587,8 +779,8 @@ class EasyConnProber(
+@@ -587,8 +781,8 @@ class EasyConnProber(
          return s
      }
  
@@ -544,7 +561,7 @@ index 72806cc..88c4fd8 100644
  
      private fun spawnAccept(port: Int, server: ServerSocket) =
          thread(name = "ec-accept-$port", isDaemon = true) {
-@@ -619,6 +811,15 @@ class EasyConnProber(
+@@ -619,6 +813,15 @@ class EasyConnProber(
       */
      private fun onAllConnectionsClosed() {
          if (!running || !everConnected || reprobing) return
@@ -561,7 +578,7 @@ index 72806cc..88c4fd8 100644
              log("[reconnect] gave up after $reconnectAttempts attempts — tap Connect to retry")
              ConnectionState.set(Phase.ERROR, "lost bike link")
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt b/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
-index 3882c05..11c572d 100644
+index 3882c05..78824cf 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
 @@ -181,9 +181,45 @@ class MainActivity : AppCompatActivity() {
@@ -939,7 +956,7 @@ index 3882c05..11c572d 100644
      }
  
      /** Wi‑Fi Direct Group Owner path (CL‑C450 / some DIRECT- SSIDs / Zontes MAC join). */
-@@ -1760,6 +1815,8 @@ class MainActivity : AppCompatActivity() {
+@@ -1760,8 +1815,16 @@ class MainActivity : AppCompatActivity() {
          /** When set with [EXTRA_START_GPX], join the bike even if not already live. */
          const val EXTRA_GPX_TO_BIKE = "gpx_to_bike"
          private const val REQ_BT_FOR_AA = 4
@@ -947,7 +964,15 @@ index 3882c05..11c572d 100644
 +        private const val PHONE_HOTSPOT_WAIT_MS = 180_000L
          /** Latched once an auto-connect attempt actually starts, so it fires only once per process. */
          @Volatile private var autoConnectStarted = false
++
++        /** After an automatic stop, let the next time the app is opened connect by itself again. */
++        fun rearmAutoConnect() {
++            autoConnectStarted = false
++            autoConnectSkipLogged = false
++        }
          /** So the "idle/not-in-range" reason is logged once, not on every onResume retry. */
+         @Volatile private var autoConnectSkipLogged = false
+     }
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt b/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt
 index 3236a03..73c6676 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/ManualWifiPairing.kt
@@ -1028,10 +1053,10 @@ index f3ef06b..d48fb4e 100644
                  "[HOTSPOT] dash hotspot creds noted ssid='$ssid' pwdLen=${pwd.length} — " +
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotLink.kt b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotLink.kt
 new file mode 100644
-index 0000000..118e054
+index 0000000..5472be3
 --- /dev/null
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/PhoneHotspotLink.kt
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,121 @@
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +// Copyright (C) 2026 Alexandru <https://alexandru.rocks> and the OpenCfMoto contributors.
 +// Part of OpenCfMoto. Free software under the GNU AGPL v3 or later; see LICENSE and NOTICE.
@@ -1039,6 +1064,7 @@ index 0000000..118e054
 +
 +import android.content.Context
 +import android.net.ConnectivityManager
++import android.os.SystemClock
 +import java.net.InetAddress
 +
 +/**
@@ -1062,6 +1088,7 @@ index 0000000..118e054
 +    @Synchronized
 +    fun begin(): Int {
 +        active = true
++        dashSeen()
 +        return ++session
 +    }
 +
@@ -1070,6 +1097,16 @@ index 0000000..118e054
 +        active = false
 +        session++
 +    }
++
++    @Volatile private var lastSeenAt = 0L
++
++    /** The dash is linked, or answered on its EasyConn port. */
++    fun dashSeen() {
++        lastSeenAt = SystemClock.elapsedRealtime()
++    }
++
++    /** How long this session has gone without any sign of the dash; 0 when not in hotspot mode. */
++    fun dashMissingMs(): Long = if (active) SystemClock.elapsedRealtime() - lastSeenAt else 0L
 +
 +    fun isCurrent(token: Int): Boolean = active && token == session
 +
@@ -1101,6 +1138,7 @@ index 0000000..118e054
 +            while (go()) {
 +                val subnet = subnets(app).firstOrNull()
 +                val peers = subnet?.let { PhoneHotspotScan.sweep(it) }.orEmpty()
++                if (peers.any { EasyConnProber.BIKE_PROBE_PORT in it.openPorts }) dashSeen()
 +                val seen = when {
 +                    subnet == null -> "hotspot is off"
 +                    peers.isEmpty() -> "no device has answered on ${subnet.interfaceName} yet"
