@@ -33,31 +33,46 @@ You need a 64-bit phone with Android 10 or later and Android Auto installed.
 Download the APK from [Releases](../../releases/latest). If you already have OpenCfMoto from another
 source, uninstall it first: this build is signed with a different key.
 
-### 2. Start Android Auto's head unit server
+### 2. Add your bike
 
-Since Android Auto 17.4, Google blocks the automatic start this app relied on.
+In OpenCfMoto, open **Garage**, enter the Wi‑Fi details by hand and tick **The bike joins my phone's
+hotspot**. A QR that only opens the Carbit download page cannot be used.
 
-1. Open the Android Auto settings and tap **Version** about 10 times to enable developer mode.
-2. Tap **⋮ → Developer settings** and turn on **Unknown sources**.
-3. Tap **⋮ → Start head unit server**.
+## Connect manually (no root needed)
 
-Repeat step 3 whenever you restart the phone. On a rooted phone the app can do it for you, see below.
+### 1. Start Android Auto's head unit server
 
-### 3. Connect
+Since Android Auto 17.4, Google blocks the automatic start this app relied on, so you start it by hand.
+
+1. In your phone's settings, search for **Android Auto** and open it.
+2. Scroll down to **Version** and tap it about 10 times, until it offers to enable developer settings.
+   Accept.
+3. Tap **⋮** at the top right, open **Developer settings** and turn on **Unknown sources**.
+4. Go back, tap **⋮** again and choose **Start head unit server**. A permanent notification should appear.
+
+You only do steps 1 to 3 once. Repeat step 4 whenever you restart the phone or Android Auto updates.
+
+### 2. Link the bike
 
 1. Force-stop the official Carbit/Zontes app. It uses the same ports.
-2. Turn on the phone's hotspot with the exact name and password the dash shows.
+2. Turn on the phone's hotspot with the exact name and password the dash shows, including upper and lower
+   case.
 3. Leave the dash on its phone connection screen.
-4. In OpenCfMoto, add the bike in **Garage** by entering the Wi‑Fi details by hand, and tick **The bike
-   joins my phone's hotspot**. A QR that only opens the Carbit download page cannot be used.
-5. Tap **Connect**.
+4. Check that the hotspot settings show **1 connected device**. If not, check the name and password again.
+5. In OpenCfMoto, tap **Connect** and wait 2 or 3 minutes without tapping **Stop**.
+
+When you finish, tap **Stop** and turn the hotspot off. To turn the server off too, use the same **⋮** menu
+in Android Auto.
+
+### Using it on the road
 
 The T310 T2 has no touchscreen, so use the on-screen pad in **Controls**, or voice. Set your route before
 you ride. Whether the handlebar buttons reach the phone on this bike has not been confirmed.
 
 ## Automatic start with root (optional)
 
-Turn on **Setup → Automatic start with root**. Then:
+On a rooted phone the app can start the server and the hotspot for you. Turn on **Setup → Automatic start
+with root**. Then:
 
 - **Connect** starts the head unit server and the hotspot, using the name and password saved in Android.
 - **Stop** turns the server off, and the hotspot too if the app turned it on.
@@ -65,13 +80,14 @@ Turn on **Setup → Automatic start with root**. Then:
 By default the app also connects as soon as you open it. To start only when you tap **Connect**, turn off
 **Setup → Auto-connect on launch**.
 
-With or without root, everything stops by itself after 10 minutes without any sign of the bike.
+With or without root, the app stops by itself after 10 minutes without any sign of the bike. Without root,
+the server and the hotspot stay on until you turn them off.
 
 ## It doesn't connect
 
 | Symptom | What to check |
 | --- | --- |
-| "Android Auto didn't attach" | The head unit server is not running. Repeat step 2. |
+| "Android Auto didn't attach" | The head unit server is not running. [Start it again](#1-start-android-autos-head-unit-server). |
 | The hotspot shows no connected devices | The name or password differs from the dash, or the bike needs the other band (2.4 / 5 GHz). |
 | The hotspot turns itself off | Turn off the Android option that stops it when nothing is connected. |
 | The dash is found but there is no picture | Open an issue with the log. |
