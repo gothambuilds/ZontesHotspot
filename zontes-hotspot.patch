@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index 79c53a6..933ea8d 100644
+index 79c53a6..866a20e 100644
 --- a/README.md
 +++ b/README.md
 @@ -76,6 +76,7 @@ CFMoto · Voge · Morini · Morbidelli · QJ Motor · Rieju · UM · Wmoto · GO
@@ -10,7 +10,7 @@ index 79c53a6..933ea8d 100644
  | 🖼️ **Screen margins** | Dedicated page — inset Android Auto from top/bottom/left/right (e.g. blank the 800NK Advanced MotoPlay pull-down). |
  | 🏍️ **Garage (multiple bikes)** | Name + photo per bike; each keeps its own display, resolution, power, and button settings. |
  | 🛰️ **Trip computer + ride logging** | Live speed/distance/duration from GPS, auto-logs every ride, day calendar of saved trips, route thumbnails, **Export GPX**. |
-@@ -309,6 +310,22 @@ Android Auto only supports a fixed set of resolutions, and dashes come in differ
+@@ -309,6 +310,25 @@ Android Auto only supports a fixed set of resolutions, and dashes come in differ
  > HD is sharper but heavier and can black-screen on some dashes — drop to a smaller size or Auto if
  > that happens.
  
@@ -26,6 +26,9 @@ index 79c53a6..933ea8d 100644
 +   shuts the hotspot down when nothing is connected.
 +3. Force-stop Carbit / EasyConnect, open the EasyConnect screen on the dash and leave it there, tap
 +   **Connect**.
++
++**Rooted phone?** Turn on **Setup → Automatic start with root**: Connect then starts the Android Auto
++head unit server and the hotspot by itself, and Stop turns the hotspot off again.
 +
 +The app listens on the hotspot interface (`10920`–`10922`) and searches it for the dash until you tap
 +**Stop**. If it doesn't link, **Share Logs** and look for the `[HOTSPOT]` lines.
@@ -121,10 +124,30 @@ index 01d839b..8efb77b 100644
          /** Intent extra: MainActivity should re-project on open (BAL-safe resume after a park). */
          const val EXTRA_RESUME = "dev.zanderp.opencfmoto.RESUME_PROJECTION"
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt b/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt
-index 6e4c9af..88f76db 100644
+index 6e4c9af..6f6d428 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/AppSettings.kt
-@@ -172,6 +172,8 @@ enum class WifiTransport(val id: String, val label: String) {
+@@ -22,6 +22,7 @@ object AppSettings {
+     private const val PREFS = "opencfmoto_bike"
+     private const val KEY_AUTO_CONNECT = "auto_connect"
+     private const val KEY_AUTO_RECOVERY = "auto_recovery"
++    private const val KEY_ROOT_AUTOMATION = "root_automation"
+     private const val KEY_LOG_TRIPS = "log_trips"
+     private const val KEY_FORCE_NON_TOUCH = "force_non_touch"
+     private const val KEY_FORCE_TOUCH = "force_touch"
+@@ -42,6 +43,11 @@ object AppSettings {
+     fun setAutoConnect(ctx: Context, on: Boolean) =
+         prefs(ctx).edit().putBoolean(KEY_AUTO_CONNECT, on).apply()
+ 
++    /** Rooted phones: Connect starts the head unit server and hotspot itself ([RootAutomation]). */
++    fun rootAutomation(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_ROOT_AUTOMATION, false)
++    fun setRootAutomation(ctx: Context, on: Boolean) =
++        prefs(ctx).edit().putBoolean(KEY_ROOT_AUTOMATION, on).apply()
++
+     fun autoRecovery(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_AUTO_RECOVERY, true)
+     fun setAutoRecovery(ctx: Context, on: Boolean) =
+         prefs(ctx).edit().putBoolean(KEY_AUTO_RECOVERY, on).apply()
+@@ -172,6 +178,8 @@ enum class WifiTransport(val id: String, val label: String) {
      AUTO("auto", "Auto (from QR)"),
      AP("ap", "Force Wi‑Fi AP"),
      P2P("p2p", "Force Wi‑Fi Direct"),
@@ -192,14 +215,15 @@ index 108bde2..61ff2f3 100644
              LogBus.log("prober start failed: $e")
              ConnectionState.set(Phase.ERROR, "prober start failed")
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt b/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt
-index 3716e5f..4d905ab 100644
+index 3716e5f..ed97ba2 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/BikeWifi.kt
-@@ -302,6 +302,7 @@ object BikeWifi {
+@@ -302,6 +302,8 @@ object BikeWifi {
       * enabled Setup → keep bike Wi-Fi after disconnect.
       */
      fun releaseSession(context: Context, log: (String) -> Unit) {
 +        PhoneHotspotLink.end()
++        RootAutomation.onSessionReleased(context)
          if (AppSettings.keepWifiAfterDisconnect(context)) {
              park(context, log)
              BikeWifiP2p.park(log)
@@ -519,14 +543,48 @@ index 72806cc..94655d9 100644
              log("[reconnect] gave up after $reconnectAttempts attempts — tap Connect to retry")
              ConnectionState.set(Phase.ERROR, "lost bike link")
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt b/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
-index 3882c05..3685164 100644
+index 3882c05..11c572d 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/MainActivity.kt
-@@ -183,7 +183,12 @@ class MainActivity : AppCompatActivity() {
+@@ -181,9 +181,45 @@ class MainActivity : AppCompatActivity() {
+ 
+     /** Start the Android Auto → bike projection for [qr]. Shared by the one-tap Connect reconnect
       *  and a fresh scan, so both paths behave identically. */
-     private fun startAaFlow(qr: QrData) {
+-    private fun startAaFlow(qr: QrData) {
++    /** Rooted phones: turn on what Connect needs, then carry on with [startAaFlow]. */
++    private fun prepareWithRoot(qr: QrData) {
++        autoConnectStarted = true // Stop turns the hotspot off; don't bring it back on resume.
++        val token = PhoneHotspotLink.begin()
++        val app = applicationContext
++        val hotspot = PhoneHotspotLink.wantedFor(this, qr)
++        ConnectionState.set(Phase.JOINING_WIFI, getString(R.string.root_preparing))
++        Thread({
++            try {
++                RootAutomation.prepare(app, hotspot)
++            } catch (e: Exception) {
++                LogBus.log("[ROOT] $e")
++            }
++            runOnUiThread {
++                if (!PhoneHotspotLink.isCurrent(token)) {
++                    // Stopped meanwhile: Stop ran before the hotspot was ours, so clean up now.
++                    if (!ConnectionState.phase.busy) RootAutomation.onSessionReleased(app)
++                } else if (isDestroyed) {
++                    PhoneHotspotLink.end()
++                    ConnectionState.set(Phase.IDLE)
++                } else {
++                    startAaFlow(qr, rootDone = true)
++                }
++            }
++        }, "root-prepare").apply { isDaemon = true }.start()
++    }
++
++    private fun startAaFlow(qr: QrData, rootDone: Boolean = false) {
          try {
 -            if (!WifiGate.ensureEnabledOrPrompt(this)) return
++            if (!rootDone && AppSettings.rootAutomation(this)) {
++                prepareWithRoot(qr)
++                return
++            }
 +            if (!phoneTransportReady(qr)) return
 +            if (PhoneHotspotLink.wantedFor(this, qr) && !phoneHotspotReady()) {
 +                // Settle this first: Android Auto takes the foreground and would cover the dialog.
@@ -536,7 +594,7 @@ index 3882c05..3685164 100644
              // AA Connect needs Nearby + Bluetooth so HUR (START_WIRELESS_PROJECTION) can run when
              // WirelessStartupActivity is a no-op (common on AA 16.4+/17.4+). Mirror/Map unchanged.
              if (!ensureNearbyBtForAaConnect()) return
-@@ -260,6 +265,61 @@ class MainActivity : AppCompatActivity() {
+@@ -260,6 +296,61 @@ class MainActivity : AppCompatActivity() {
          }
      }
  
@@ -598,7 +656,7 @@ index 3882c05..3685164 100644
      private fun aaAlreadyLiveOrTerminal(): Boolean {
          val p = ConnectionState.phase
          return AaVideoBridge.aaSessionLive || AaVideoBridge.aaDecoding ||
-@@ -710,7 +770,9 @@ class MainActivity : AppCompatActivity() {
+@@ -710,7 +801,9 @@ class MainActivity : AppCompatActivity() {
          if (!explicit && !AndroidAutoService.isParked && ConnectionState.phase != Phase.WAITING_FOR_BIKE) return
          val saved = BikeMemory.lastQr(this) ?: return
          // On a plain open (not an explicit tap), only resume when the bike doesn't look clearly absent.
@@ -609,13 +667,15 @@ index 3882c05..3685164 100644
          intent?.removeExtra(AndroidAutoService.EXTRA_RESUME)
          log("→ Resuming projection to '${BikeMemory.lastBikeName(this)}' from the foreground")
          autoConnectStarted = true
-@@ -760,14 +822,20 @@ class MainActivity : AppCompatActivity() {
+@@ -760,14 +853,22 @@ class MainActivity : AppCompatActivity() {
              logAutoConnectSkipOnce("Android Auto not installed")
              return
          }
 -        if (!WifiGate.isWifiEnabled(this)) {
 +        val hotspotMode = PhoneHotspotLink.wantedFor(this, saved)
-+        if (hotspotMode && PhoneHotspotLink.subnets(this).isEmpty()) {
++        if (hotspotMode && !AppSettings.rootAutomation(this) &&
++            PhoneHotspotLink.subnets(this).isEmpty()
++        ) {
 +            logAutoConnectSkipOnce("phone hotspot is off — will retry when it is on")
 +            return
 +        }
@@ -632,16 +692,16 @@ index 3882c05..3685164 100644
          if (inRange == false) {
              logAutoConnectSkipOnce("'${BikeMemory.lastBikeName(this)}' not in range — will retry when its Wi-Fi appears")
              return
-@@ -777,7 +845,7 @@ class MainActivity : AppCompatActivity() {
+@@ -777,7 +878,7 @@ class MainActivity : AppCompatActivity() {
          // later onResume doesn't fire a second attempt. Use the main looper (not the view) so a
          // dependency dialog can't cancel the delayed start with the view.
          autoConnectStarted = true
 -        val why = if (inRange == true) "Wi-Fi in range" else "range unknown — trying anyway"
-+        val why = if (hotspotMode) "phone hotspot is on" else if (inRange == true) "Wi-Fi in range" else "range unknown — trying anyway"
++        val why = if (hotspotMode) "phone hotspot mode" else if (inRange == true) "Wi-Fi in range" else "range unknown — trying anyway"
          log("→ Auto-connect: '${BikeMemory.lastBikeName(this)}' ($why). Disable in Setup ▸ Startup.")
          ProjectionHolder.projection = null   // bike uses the AA pipeline, not mirror
          ensureLocationPermission()
-@@ -827,6 +895,7 @@ class MainActivity : AppCompatActivity() {
+@@ -827,6 +928,7 @@ class MainActivity : AppCompatActivity() {
              ProjectionService.stop(this)
              // NOTE: AndroidAutoService is intentionally NOT stopped here — it is a foreground service
              // meant to keep running when the phone is backgrounded/locked. Use "Stop Android Auto".
@@ -649,7 +709,7 @@ index 3882c05..3685164 100644
              BikeWifi.leave(this, ::log)
              BikeWifiP2p.stop(::log)
          }
-@@ -1027,21 +1096,22 @@ class MainActivity : AppCompatActivity() {
+@@ -1027,21 +1129,22 @@ class MainActivity : AppCompatActivity() {
       * completes even if the activity is destroyed/recreated after it was armed.
       */
      private fun joinWifi(qr: QrData, gateOnAaSteady: Boolean) {
@@ -678,7 +738,7 @@ index 3882c05..3685164 100644
              WifiTransport.AUTO ->
                  (qr.supportsP2p && !qr.supportsAp) ||
                      (qr.ssid.startsWith("DIRECT-", ignoreCase = true) &&
-@@ -1114,127 +1184,79 @@ class MainActivity : AppCompatActivity() {
+@@ -1114,127 +1217,79 @@ class MainActivity : AppCompatActivity() {
      }
  
      /**
@@ -861,7 +921,7 @@ index 3882c05..3685164 100644
      }
  
      /** Wi‑Fi Direct Group Owner path (CL‑C450 / some DIRECT- SSIDs / Zontes MAC join). */
-@@ -1760,6 +1782,8 @@ class MainActivity : AppCompatActivity() {
+@@ -1760,6 +1815,8 @@ class MainActivity : AppCompatActivity() {
          /** When set with [EXTRA_START_GPX], join the bike even if not already live. */
          const val EXTRA_GPX_TO_BIKE = "gpx_to_bike"
          private const val REQ_BT_FOR_AA = 4
@@ -1254,11 +1314,253 @@ index 47380e5..f17e9fc 100644
          /**
           * Synthetic pairing URL for bikes that show SSID + password (e.g. Benelli TRK) instead of
           * a scannable Carbit QR. [action]=1 → SoftAP path (not Wi‑Fi Direct).
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/RootAutomation.kt b/app/src/main/java/dev/zanderp/opencfmoto/RootAutomation.kt
+new file mode 100644
+index 0000000..ad138c9
+--- /dev/null
++++ b/app/src/main/java/dev/zanderp/opencfmoto/RootAutomation.kt
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++// Copyright (C) 2026 Alexandru <https://alexandru.rocks> and the OpenCfMoto contributors.
++// Part of OpenCfMoto. Free software under the GNU AGPL v3 or later; see LICENSE and NOTICE.
++package dev.zanderp.opencfmoto
++
++import android.content.Context
++import java.util.concurrent.TimeUnit
++import kotlin.concurrent.thread
++
++/**
++ * Optional, off by default, rooted phones only: does the two chores Android keeps from normal
++ * apps — starting Android Auto's head unit server (17.4+) and turning the phone hotspot on.
++ * Every call blocks; use a worker thread.
++ */
++object RootAutomation {
++    private const val HEAD_UNIT_SERVICE =
++        "com.google.android.projection.gearhead/" +
++            "com.google.android.projection.gearhead.companion.DeveloperHeadUnitNetworkService"
++    /** Port 5277 (0x149D) in LISTEN state. Read from /proc: connecting would use up a session. */
++    private const val SERVER_LISTENING =
++        "grep -qE ':149D 0+:0000 0A' /proc/net/tcp /proc/net/tcp6"
++
++    /** We turned the hotspot on, so Stop turns it off again. */
++    @Volatile private var hotspotIsOurs = false
++
++    private class Result(val code: Int, val output: String)
++
++    fun hasRoot(): Boolean = su("id").output.contains("uid=0")
++
++    /** Start whatever is missing. Failures are logged; Connect goes on and reports what is off. */
++    @Synchronized
++    fun prepare(ctx: Context, hotspot: Boolean) {
++        startHeadUnitServer()
++        if (!hotspot) return
++        if (PhoneHotspotLink.subnets(ctx).isEmpty()) startHotspot(ctx)
++        // The hotspot is on with the rider's saved settings: nothing left for the dialog to ask.
++        if (PhoneHotspotLink.subnets(ctx).isNotEmpty()) PhoneHotspotAssist.setSetupDone(ctx, true)
++    }
++
++    fun onSessionReleased(ctx: Context) {
++        if (!hotspotIsOurs) return
++        val app = ctx.applicationContext
++        thread(name = "root-hotspot-off", isDaemon = true) { stopHotspot(app) }
++    }
++
++    private fun startHeadUnitServer() {
++        val r = su(
++            "$SERVER_LISTENING && echo ALREADY && exit 0; " +
++                "am start-foreground-service -n $HEAD_UNIT_SERVICE 2>&1; " +
++                "for i in 1 2 3 4 5 6 7 8 9 10; do " +
++                "$SERVER_LISTENING && echo STARTED && exit 0; sleep 0.5; done; echo NOT_LISTENING; exit 1",
++        )
++        LogBus.log("[ROOT] head unit server: ${r.output} (exit ${r.code})")
++    }
++
++    private fun startHotspot(ctx: Context) {
++        for (uid in listOf("2000", "0")) {
++            val r = tethering(ctx, uid, "on")
++            LogBus.log("[ROOT] hotspot on (uid $uid): ${r.output} (exit ${r.code})")
++            if (waitFor(8_000) { PhoneHotspotLink.subnets(ctx).isNotEmpty() }) {
++                hotspotIsOurs = true
++                return
++            }
++        }
++    }
++
++    @Synchronized
++    private fun stopHotspot(ctx: Context) {
++        if (!hotspotIsOurs) return
++        hotspotIsOurs = false
++        for (uid in listOf("2000", "0")) {
++            val r = tethering(ctx, uid, "off")
++            LogBus.log("[ROOT] hotspot off (uid $uid): ${r.output} (exit ${r.code})")
++            if (waitFor(4_000) { PhoneHotspotLink.subnets(ctx).isEmpty() }) return
++        }
++    }
++
++    private fun tethering(ctx: Context, uid: String, action: String): Result =
++        su(
++            "CLASSPATH='${ctx.applicationInfo.sourceDir}' app_process /system/bin " +
++                "${RootHotspotMain::class.java.name} $action 2>&1",
++            uid,
++        )
++
++    private fun waitFor(ms: Long, condition: () -> Boolean): Boolean {
++        val until = System.currentTimeMillis() + ms
++        while (System.currentTimeMillis() < until) {
++            if (condition()) return true
++            Thread.sleep(300)
++        }
++        return condition()
++    }
++
++    /** 30s leaves time to answer the root manager's prompt the first time. */
++    private fun su(command: String, uid: String = "0", timeoutMs: Long = 30_000): Result {
++        val process = try {
++            ProcessBuilder(
++                if (uid == "0") listOf("su", "-c", command) else listOf("su", uid, "-c", command),
++            ).redirectErrorStream(true).start()
++        } catch (e: Exception) {
++            return Result(-1, "no su: ${e.message}")
++        }
++        val out = StringBuffer()
++        val reader = thread(isDaemon = true) {
++            try {
++                process.inputStream.bufferedReader().forEachLine { out.append(it).append(" | ") }
++            } catch (_: Exception) {
++            }
++        }
++        val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
++        if (!finished) process.destroy()
++        reader.join(500)
++        val text = out.toString().removeSuffix(" | ").take(600)
++        return if (finished) Result(process.exitValue(), text) else Result(-2, "timeout; $text")
++    }
++}
+diff --git a/app/src/main/java/dev/zanderp/opencfmoto/RootHotspotMain.kt b/app/src/main/java/dev/zanderp/opencfmoto/RootHotspotMain.kt
+new file mode 100644
+index 0000000..5ffe41f
+--- /dev/null
++++ b/app/src/main/java/dev/zanderp/opencfmoto/RootHotspotMain.kt
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++// Copyright (C) 2026 Alexandru <https://alexandru.rocks> and the OpenCfMoto contributors.
++// Part of OpenCfMoto. Free software under the GNU AGPL v3 or later; see LICENSE and NOTICE.
++package dev.zanderp.opencfmoto
++
++import android.os.Binder
++import android.os.IBinder
++import android.os.Parcel
++import android.os.Process
++import java.lang.reflect.Method
++import java.lang.reflect.Proxy
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import kotlin.system.exitProcess
++
++/**
++ * Turns the phone's own hotspot on/off. NOT part of the app process: [RootAutomation] runs it with
++ * `app_process` as the shell user (or root), which may call the system tethering service.
++ *
++ * No Wi‑Fi configuration is passed, so Android uses the name/password saved in its settings —
++ * the same thing the quick-settings tile does. Carrier checks are left in place.
++ */
++object RootHotspotMain {
++    private const val TETHERING_WIFI = 0
++    private const val SCOPE_GLOBAL = 1
++
++    @JvmStatic
++    fun main(args: Array<String>) {
++        val code = try {
++            run(on = args.firstOrNull() != "off")
++        } catch (t: Throwable) {
++            val e = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
++            println("HOTSPOT error $e")
++            1
++        }
++        System.out.flush()
++        exitProcess(code)
++    }
++
++    private fun run(on: Boolean): Int {
++        val binder = Class.forName("android.os.ServiceManager")
++            .getMethod("getService", String::class.java)
++            .invoke(null, "tethering") as? IBinder ?: error("no tethering service")
++        val connector = Class.forName("android.net.ITetheringConnector\$Stub")
++            .getMethod("asInterface", IBinder::class.java)
++            .invoke(null, binder)!!
++        val name = if (on) "startTethering" else "stopTethering"
++        val method = Class.forName("android.net.ITetheringConnector").methods
++            .first { it.name == name }
++
++        val done = CountDownLatch(1)
++        var result = -1
++        val receiver = object : Binder() {
++            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
++                if (code != IBinder.FIRST_CALL_TRANSACTION) {
++                    return super.onTransact(code, data, reply, flags)
++                }
++                data.enforceInterface("android.net.IIntResultListener")
++                result = data.readInt()
++                done.countDown()
++                return true
++            }
++        }
++        method.invoke(connector, *arguments(method, receiver))
++        if (!done.await(12, TimeUnit.SECONDS)) {
++            println("HOTSPOT $name timeout")
++            return 2
++        }
++        println("HOTSPOT $name result=$result") // 0 = TETHER_ERROR_NO_ERROR
++        return if (result == 0) 0 else 3
++    }
++
++    /** Fill by type: Android 11 has no attribution tag, later versions do. */
++    private fun arguments(method: Method, receiver: Binder): Array<Any?> {
++        var pkgSet = false
++        return method.parameterTypes.map { type ->
++            when {
++                type == Int::class.javaPrimitiveType -> TETHERING_WIFI
++                type == String::class.java -> if (pkgSet) null else {
++                    pkgSet = true
++                    if (Process.myUid() == 0) "root" else "com.android.shell"
++                }
++                type.name == "android.net.TetheringRequestParcel" -> request(type)
++                type.name == "android.net.IIntResultListener" ->
++                    Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, m, _ ->
++                        if (m.name == "asBinder") receiver else null
++                    }
++                else -> error("unexpected ${method.name} parameter ${type.name}")
++            }
++        }.toTypedArray()
++    }
++
++    private fun request(type: Class<*>): Any {
++        val parcel = type.getDeclaredConstructor().newInstance()
++        fun set(field: String, value: Any) =
++            runCatching { type.getField(field).set(parcel, value) }
++        set("tetheringType", TETHERING_WIFI)
++        set("connectivityScope", SCOPE_GLOBAL)
++        set("showProvisioningUi", true)
++        return parcel
++    }
++}
 diff --git a/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt b/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt
-index 9959d97..033afe5 100644
+index 9959d97..f785b02 100644
 --- a/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt
 +++ b/app/src/main/java/dev/zanderp/opencfmoto/SetupActivity.kt
-@@ -199,6 +199,7 @@ class SetupActivity : AppCompatActivity() {
+@@ -144,6 +144,11 @@ class SetupActivity : AppCompatActivity() {
+         findViewById<MaterialButton>(R.id.autoconnect_off).setOnClickListener { setAutoConnect(false) }
+         findViewById<MaterialButton>(R.id.recovery_on).setOnClickListener { setAutoRecovery(true) }
+         findViewById<MaterialButton>(R.id.recovery_off).setOnClickListener { setAutoRecovery(false) }
++        findViewById<MaterialButton>(R.id.root_on).setOnClickListener { enableRootAutomation() }
++        findViewById<MaterialButton>(R.id.root_off).setOnClickListener {
++            AppSettings.setRootAutomation(this, false)
++            refreshOptions()
++        }
+         findViewById<MaterialButton>(R.id.btclock_on).setOnClickListener { setBtClock(true) }
+         findViewById<MaterialButton>(R.id.btclock_off).setOnClickListener { setBtClock(false) }
+         findViewById<MaterialButton>(R.id.clocklab_preset_latest).setOnClickListener {
+@@ -199,6 +204,7 @@ class SetupActivity : AppCompatActivity() {
          findViewById<MaterialButton>(R.id.transport_auto).setOnClickListener { setTransport(WifiTransport.AUTO) }
          findViewById<MaterialButton>(R.id.transport_ap).setOnClickListener { setTransport(WifiTransport.AP) }
          findViewById<MaterialButton>(R.id.transport_p2p).setOnClickListener { setTransport(WifiTransport.P2P) }
@@ -1266,7 +1568,42 @@ index 9959d97..033afe5 100644
          findViewById<MaterialButton>(R.id.secrets_on).setOnClickListener { setSecrets(true) }
          findViewById<MaterialButton>(R.id.secrets_off).setOnClickListener { setSecrets(false) }
          findViewById<MaterialButton>(R.id.telemetry_on).setOnClickListener { setTelemetry(true) }
-@@ -604,7 +605,8 @@ class SetupActivity : AppCompatActivity() {
+@@ -378,6 +384,24 @@ class SetupActivity : AppCompatActivity() {
+         Toast.makeText(this, "Auto-recovery ${if (on) "on" else "off"}", Toast.LENGTH_SHORT).show()
+     }
+ 
++    /** Asks the root manager right away, so its prompt never shows up mid-ride. */
++    private fun enableRootAutomation() {
++        Toast.makeText(this, R.string.root_checking, Toast.LENGTH_SHORT).show()
++        val app = applicationContext
++        Thread({
++            val ok = RootAutomation.hasRoot()
++            LogBus.log("[ROOT] access ${if (ok) "granted" else "denied or not available"}")
++            AppSettings.setRootAutomation(app, ok)
++            runOnUiThread {
++                if (isDestroyed) return@runOnUiThread
++                refreshOptions()
++                Toast.makeText(
++                    this, if (ok) R.string.root_ok else R.string.root_denied, Toast.LENGTH_LONG,
++                ).show()
++            }
++        }, "root-check").apply { isDaemon = true }.start()
++    }
++
+     private fun setBtClock(on: Boolean) {
+         AppSettings.setBluetoothClockSync(this, on)
+         refreshOptions()
+@@ -562,6 +586,9 @@ class SetupActivity : AppCompatActivity() {
+         highlight(AppSettings.autoRecovery(this),
+             R.id.recovery_on to true,
+             R.id.recovery_off to false)
++        highlight(AppSettings.rootAutomation(this),
++            R.id.root_on to true,
++            R.id.root_off to false)
+         highlight(AppSettings.bluetoothClockSync(this),
+             R.id.btclock_on to true,
+             R.id.btclock_off to false)
+@@ -604,7 +631,8 @@ class SetupActivity : AppCompatActivity() {
          highlight(transport,
              R.id.transport_auto to WifiTransport.AUTO,
              R.id.transport_ap to WifiTransport.AP,
@@ -1277,10 +1614,61 @@ index 9959d97..033afe5 100644
          findViewById<android.widget.TextView>(R.id.secrets_desc).text =
              if (secrets) getString(R.string.setup_secrets_on_desc)
 diff --git a/app/src/main/res/layout/activity_setup.xml b/app/src/main/res/layout/activity_setup.xml
-index e470cb8..5c9db97 100644
+index e470cb8..954fc6d 100644
 --- a/app/src/main/res/layout/activity_setup.xml
 +++ b/app/src/main/res/layout/activity_setup.xml
-@@ -1757,6 +1757,14 @@
+@@ -1277,6 +1277,50 @@
+                     android:layout_height="wrap_content"
+                     android:text="@string/setup_bt_trigger_none" />
+ 
++                <!-- Root automation -->
++                <TextView
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="16dp"
++                    android:text="@string/root_title"
++                    android:textColor="@color/text_primary"
++                    android:textSize="16sp"
++                    android:textStyle="bold" />
++
++                <TextView
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="2dp"
++                    android:layout_marginBottom="6dp"
++                    android:text="@string/root_desc"
++                    android:textColor="@color/text_secondary"
++                    android:textSize="13sp" />
++
++                <LinearLayout
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:baselineAligned="false"
++                    android:orientation="horizontal">
++
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/root_on"
++                        style="@style/Widget.OpenCfMoto.Segment"
++                        android:layout_width="0dp"
++                        android:layout_height="wrap_content"
++                        android:layout_marginEnd="4dp"
++                        android:layout_weight="1"
++                        android:text="@string/gpx_on" />
++
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/root_off"
++                        style="@style/Widget.OpenCfMoto.Segment"
++                        android:layout_width="0dp"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="4dp"
++                        android:layout_weight="1"
++                        android:text="@string/gpx_off" />
++                </LinearLayout>
++
+                 <!-- Auto-recovery -->
+                 <TextView
+                     android:layout_width="match_parent"
+@@ -1757,6 +1801,14 @@
                          android:text="@string/setup_p2p" />
                  </LinearLayout>
  
@@ -1296,10 +1684,10 @@ index e470cb8..5c9db97 100644
                      android:layout_width="match_parent"
                      android:layout_height="wrap_content"
 diff --git a/app/src/main/res/values-es/strings.xml b/app/src/main/res/values-es/strings.xml
-index f99792a..9ff34ef 100644
+index f99792a..cfa21a3 100644
 --- a/app/src/main/res/values-es/strings.xml
 +++ b/app/src/main/res/values-es/strings.xml
-@@ -583,4 +583,8 @@
+@@ -583,4 +583,14 @@
      <string name="setup_anonymous_telemetry_on">Activado — pings y fallos anónimos</string>
      <string name="setup_anonymous_telemetry_off">Desactivado — no se sube nada</string>
      <string name="setup_anonymous_id">Id anónimo: %1$s</string>
@@ -1307,12 +1695,18 @@ index f99792a..9ff34ef 100644
 +    <string name="main_phone_hotspot_off">El punto de acceso está apagado: actívalo para continuar</string>
 +    <string name="main_phone_hotspot_listening">Punto de acceso activo, esperando a que se conecte la moto…</string>
 +    <string name="manual_wifi_phone_hotspot">La moto se conecta al punto de acceso de mi teléfono (p. ej. Zontes)</string>
++    <string name="root_title">Inicio automático con root</string>
++    <string name="root_desc">Solo para teléfonos con root. Conectar inicia el servidor de Android Auto y enciende el punto de acceso con el nombre y la clave ya guardados. Detener vuelve a apagarlo.</string>
++    <string name="root_preparing">Preparando Android Auto y el punto de acceso…</string>
++    <string name="root_checking">Pidiendo acceso root…</string>
++    <string name="root_ok">Root concedido. Conectar ahora prepara todo.</string>
++    <string name="root_denied">Sin acceso root. Autoriza OpenCfMoto en tu gestor de root y prueba otra vez.</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 234ef73..2a6c2f7 100644
+index 234ef73..07937eb 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -637,4 +637,8 @@
+@@ -637,4 +637,14 @@
      <string name="setup_anonymous_telemetry_on">On — anonymous pings &amp; crash reports</string>
      <string name="setup_anonymous_telemetry_off">Off — nothing uploaded</string>
      <string name="setup_anonymous_id">Anonymous id: %1$s</string>
@@ -1320,6 +1714,12 @@ index 234ef73..2a6c2f7 100644
 +    <string name="main_phone_hotspot_off">Phone hotspot is off — turn it on to continue</string>
 +    <string name="main_phone_hotspot_listening">Phone hotspot is on, waiting for the bike to join…</string>
 +    <string name="manual_wifi_phone_hotspot">The bike joins my phone\'s hotspot (e.g. Zontes)</string>
++    <string name="root_title">Automatic start with root</string>
++    <string name="root_desc">Rooted phones only. Connect starts the Android Auto head unit server and turns the phone hotspot on with its saved name and password. Stop turns the hotspot off again.</string>
++    <string name="root_preparing">Preparing Android Auto and hotspot…</string>
++    <string name="root_checking">Asking for root access…</string>
++    <string name="root_ok">Root granted. Connect now prepares everything.</string>
++    <string name="root_denied">No root access. Allow OpenCfMoto in your root manager and try again.</string>
  </resources>
 diff --git a/app/src/test/java/dev/zanderp/opencfmoto/AndroidAutoServiceTest.kt b/app/src/test/java/dev/zanderp/opencfmoto/AndroidAutoServiceTest.kt
 index c5238c0..e71e842 100644
